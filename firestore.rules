@@ -8,14 +8,32 @@ rules_version = '2';
 //   2. un blocage supprime l'amitié et empêche de la recréer.
 // Envoyer un message, réagir, voir la présence ou écrire « en train d'écrire »
 // ne demande donc qu'une seule vérification : « sommes-nous amis ? »
+//
+// Bannissement : signedIn() est faux pour un compte présent dans barred/. Comme
+// toutes les règles passent par cette fonction, un compte banni ne peut plus rien
+// lire ni écrire, même avec une app modifiée.
 
 service cloud.firestore {
   match /databases/{database}/documents {
 
     // ───────────── Outils ─────────────
 
+    // Connecté, et ni banni ni en attente d'un accord.
     function signedIn() {
-      return request.auth != null;
+      return request.auth != null && !isBarred(request.auth.uid);
+    }
+
+    function isBarred(uid) {
+      return exists(/databases/$(database)/documents/barred/$(uid));
+    }
+
+    // Administrateur : ce compte Google, et lui seul. L'adresse vient du jeton
+    // signé par Firebase, l'app ne peut pas l'inventer.
+    function isAdmin() {
+      return request.auth != null
+        && request.auth.token.email == 'gabrielpezzoli03@gmail.com'
+        && request.auth.token.email_verified == true
+        && request.auth.token.firebase.sign_in_provider == 'google.com';
     }
 
     function me() {
@@ -194,14 +212,19 @@ service cloud.firestore {
       }
 
       // Lecture d'un profil à la fois : il faut déjà connaître l'uid, obtenu
-      // par un code ami. Lister les profils est interdit.
+      // par un code ami. Seul l'administrateur peut lister les comptes.
       allow get: if signedIn();
+      allow list: if isAdmin();
 
       allow create: if isMe(uid)
         && validProfile(request.resource.data)
         && request.resource.data.photoV == 0
         && request.resource.data.createdAt == request.time
-        && existsAfter(/databases/$(database)/documents/users/$(uid)/private/account);
+        && existsAfter(/databases/$(database)/documents/users/$(uid)/private/account)
+        // Validation activée : le compte naît en attente d'un accord.
+        && (!exists(/databases/$(database)/documents/settings/approval)
+            || isAdmin()
+            || existsAfter(/databases/$(database)/documents/barred/$(uid)));
 
       allow update: if isMe(uid)
         && validProfile(request.resource.data)
@@ -270,12 +293,50 @@ service cloud.firestore {
       // Adresses de notification de mes appareils : mes amis seuls les lisent,
       // pour pouvoir me prévenir d'un message.
       match /push/{dev} {
-        allow read: if signedIn() && (me() == uid || areFriends(uid, me()));
+        allow read: if signedIn() && (me() == uid || (areFriends(uid, me()) && !isBarred(uid)));
         allow create, update: if isMe(uid)
           && dev.matches('[a-f0-9]{16}')
           && validPush(request.resource.data);
         allow delete: if isMe(uid);
       }
+    }
+
+    // ───────────── Administration ─────────────
+
+    // Comptes sans accès. Chacun ne voit que son propre état.
+    match /barred/{uid} {
+      allow get: if isAdmin() || (request.auth != null && request.auth.uid == uid);
+      allow list: if isAdmin();
+
+      function validBar(state) {
+        return request.resource.data.keys().hasOnly(['state', 'at'])
+          && request.resource.data.state == state
+          && request.resource.data.at == request.time;
+      }
+
+      // L'administrateur bannit n'importe qui sauf lui-même. Un nouveau compte
+      // peut seulement se mettre en attente, au moment où il est créé.
+      allow create: if (isAdmin() && uid != me() && validBar('banned'))
+        || (request.auth != null && request.auth.uid == uid && !isAdmin() && validBar('waiting')
+            && !exists(/databases/$(database)/documents/users/$(uid))
+            && existsAfter(/databases/$(database)/documents/users/$(uid)));
+
+      allow update: if isAdmin() && uid != me() && validBar('banned');
+
+      allow delete: if isAdmin();
+    }
+
+    // settings/approval présent : chaque nouveau compte attend un accord.
+    // settings/admin n'existe pas : le lire sans refus prouve qu'on est l'administrateur.
+    match /settings/{id} {
+      allow get: if isAdmin() || (request.auth != null && id == 'approval');
+
+      allow create, update: if isAdmin()
+        && id == 'approval'
+        && request.resource.data.keys().hasOnly(['at'])
+        && request.resource.data.at == request.time;
+
+      allow delete: if isAdmin() && id == 'approval';
     }
 
     // ───────────── Photos de profil personnalisées ─────────────
@@ -318,7 +379,8 @@ service cloud.firestore {
     // ───────────── Présence ─────────────
 
     match /presence/{uid} {
-      allow get: if isMe(uid) || (signedIn() && areFriends(me(), uid));
+      allow get: if isMe(uid) || (signedIn() && areFriends(me(), uid)) || isAdmin();
+      allow list: if isAdmin();
 
       allow create, update: if isMe(uid)
         && request.resource.data.keys().hasOnly(['online', 'lastSeen'])

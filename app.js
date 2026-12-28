@@ -12,7 +12,7 @@ import {
   waitForPendingWrites,
 } from './firebase.js';
 
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 
 const MAX = {
   name: 40,
@@ -375,6 +375,7 @@ let S = null; // session de l'utilisateur connecté
 let chat = null; // conversation ouverte
 let calls = null; // module d'appels, chargé à part
 let push = null; // module de notifications, chargé à part
+let admin = null; // panneau d'administration, chargé pour l'administrateur seulement
 let sessionId = 0;
 let splashTimer = null;
 
@@ -663,13 +664,14 @@ async function logout() {
   await leave();
 }
 
-async function leave() {
+/** « notice » : message à afficher sur l'écran de connexion, après rechargement. */
+async function leave(notice = '') {
   if (calls) calls.hangUp();
   if (S) closeChat(); // un chat éphémère doit savoir que je suis parti
   showSplash('Déconnexion…');
   if (S) await Promise.race([beat(false), wait(1500)]);
   // Le compte suivant sur cet appareil ne doit pas recevoir mes notifications.
-  if (S && push) await Promise.race([push.suspend().catch((e) => console.warn('Désabonnement :', e.code || e)), wait(3000)]);
+  if (push) await Promise.race([push.suspend().catch((e) => console.warn('Désabonnement :', e.code || e)), wait(3000)]);
   setBadge(0);
   await Promise.race([waitForPendingWrites(db).catch(() => {}), wait(2500)]);
   endSession();
@@ -682,6 +684,7 @@ async function leave() {
   } catch (e) {
     console.warn('Nettoyage après déconnexion :', e.code || e);
   }
+  if (notice) try { sessionStorage.setItem(NOTICE, notice); } catch { /* stockage bloqué */ }
   location.replace(location.pathname);
 }
 
@@ -745,7 +748,9 @@ function start() {
       endSession();
       rememberSession(false);
       showScreen('login');
-      if (isIos) reportInterrupted();
+      const notice = takeNotice();
+      if (notice) loginError(notice);
+      else if (isIos) reportInterrupted();
       else reportRedirect(redirect);
     }
   });
@@ -783,6 +788,13 @@ const ref = {
   push: (uid, dev) => doc(db, 'users', uid, 'push', dev),
   groupPushes: (cid) => collection(db, ...root(cid), 'push'),
   groupPush: (cid, id) => doc(db, ...root(cid), 'push', id),
+  // Administration (voir admin.js et firestore.rules)
+  bar: (uid) => doc(db, 'barred', uid),
+  bars: () => collection(db, 'barred'),
+  approval: () => doc(db, 'settings', 'approval'),
+  adminProof: () => doc(db, 'settings', 'admin'),
+  accounts: (n) => query(collection(db, 'users'), orderBy('createdAt', 'desc'), limit(n)),
+  presences: () => collection(db, 'presence'),
 };
 
 async function startSession(user) {
@@ -791,10 +803,18 @@ async function startSession(user) {
   const id = ++sessionId;
   showSplash('Chargement…');
 
+  let bar = '';
   try {
-    await within(20_000, ensureProfile(user));
+    const profile = ensureProfile(user);
+    profile.catch(() => {}); // relu juste après
+    // Le serveur refuse tout à un compte banni : ici, on évite surtout un écran d'erreur obscur.
+    bar = await Promise.race([barOf(user.uid), wait(4000).then(() => '')]);
+    if (!bar) bar = await within(20_000, profile);
   } catch (e) {
     if (id !== sessionId) return;
+    bar = e.code === 'permission-denied' ? await barOf(user.uid) : '';
+    if (id !== sessionId) return;
+    if (bar) { closeDoor(user, bar); return; }
     console.error(e);
     const denied = e.code === 'permission-denied';
     showFatal(denied ? 'Accès refusé par Firestore' : 'Connexion au serveur impossible',
@@ -805,6 +825,7 @@ async function startSession(user) {
     return;
   }
   if (id !== sessionId) return;
+  if (bar) { closeDoor(user, bar); return; }
   try {
     openSession(user);
   } catch (e) {
@@ -812,6 +833,54 @@ async function startSession(user) {
     showFatal('L\'app n\'a pas pu s\'ouvrir', 'Ta connexion a réussi, mais l\'affichage a échoué. Recharge la page.',
       { retry: () => location.reload(), canLogout: true });
   }
+}
+
+// ── Accès : compte banni, ou nouveau compte en attente ──
+
+/** 'banned', 'waiting', ou '' si l'accès est libre. */
+async function barOf(uid) {
+  if (!navigator.onLine) return '';
+  try {
+    const d = await getDocFromServer(ref.bar(uid));
+    return d.exists() ? d.data().state : '';
+  } catch { return ''; } // réseau coupé, ou règles d'une version précédente
+}
+
+/** Suit l'état du compte : une décision de l'administrateur s'applique aussitôt. */
+function watchBar(uid, onChange) {
+  listen('bar', ref.bar(uid), (snap) => {
+    if (snap.metadata.fromCache) return; // une copie locale peut être périmée
+    onChange(snap.exists() ? snap.data().state : '');
+  }, { meta: true, onError: () => {} });
+}
+
+function closeDoor(user, bar) {
+  if (bar !== 'waiting') { expel(); return; }
+  showFatal('Compte en attente', 'Ton inscription est bien reçue. L\'administrateur de VibeChat doit encore l\'accepter : cette page s\'ouvrira toute seule.', { canLogout: true });
+  watchBar(user.uid, (state) => {
+    if (state === 'waiting') return;
+    if (state) expel();
+    else startSession(user);
+  });
+}
+
+const NOTICE = 'vibechat-notice';
+
+let expelling = false;
+
+/** Compte banni : on ferme tout, on efface la copie locale, et on l'explique. */
+async function expel() {
+  if (expelling) return;
+  expelling = true;
+  await leave('Ce compte a été bloqué par l\'administrateur de VibeChat.');
+}
+
+function takeNotice() {
+  try {
+    const text = sessionStorage.getItem(NOTICE) || '';
+    sessionStorage.removeItem(NOTICE);
+    return text;
+  } catch { return ''; }
 }
 
 function openSession(user) {
@@ -832,6 +901,9 @@ function openSession(user) {
   };
 
   const failed = (e) => toast(explain(e), 'error');
+
+  watchBar(S.uid, (state) => { if (state) expel(); });
+  loadAdmin(S.uid);
 
   listen('account', ref.account(S.uid), (snap) => {
     S.code = snap.exists() ? snap.data().code : '';
@@ -900,6 +972,7 @@ function endSession() {
   stopPrefix('');
   for (const s of [...openSheets]) s.close();
   photoCache.clear();
+  admin = null;
   S = null;
   document.title = 'VibeChat';
 }
@@ -989,8 +1062,7 @@ function googlePhoto(user) {
 async function ensureProfile(user) {
   const account = await getDoc(ref.account(user.uid));
   if (!account.exists()) {
-    await createProfile(user);
-    return;
+    return createProfile(user);
   }
   // La photo Google a pu changer depuis la dernière visite.
   const profile = await getDoc(ref.user(user.uid));
@@ -999,14 +1071,18 @@ async function ensureProfile(user) {
     updateDoc(ref.user(user.uid), { photoURL, updatedAt: serverTimestamp() })
       .catch((e) => console.warn('Photo Google non actualisée :', e.code || e));
   }
+  return '';
 }
 
+/** Renvoie 'waiting' si le compte créé doit attendre l'accord de l'administrateur. */
 async function createProfile(user) {
+  const approval = await getDoc(ref.approval()).then((d) => d.exists(), () => false);
+  const waits = approval && !await provesAdmin();
   for (let attempt = 0; attempt < 5; attempt += 1) {
     const code = newCode();
     const done = await runTransaction(db, async (tx) => {
       const mine = await tx.get(ref.account(user.uid));
-      if (mine.exists()) return true; // déjà créé dans un autre onglet
+      if (mine.exists()) return 'known'; // déjà créé dans un autre onglet
       const taken = await tx.get(ref.code(code));
       if (taken.exists()) return false; // code déjà pris : on en tire un autre
       tx.set(ref.user(user.uid), {
@@ -1019,9 +1095,10 @@ async function createProfile(user) {
       });
       tx.set(ref.account(user.uid), { code, updatedAt: serverTimestamp() });
       tx.set(ref.code(code), { uid: user.uid, createdAt: serverTimestamp() });
-      return true;
+      if (waits) tx.set(ref.bar(user.uid), { state: 'waiting', at: serverTimestamp() });
+      return 'new';
     });
-    if (done) return;
+    if (done) return waits && done === 'new' ? 'waiting' : '';
   }
   throw new UserError('Impossible de créer ton code ami. Réessaie.');
 }
@@ -1271,6 +1348,10 @@ function renderTabs() {
   $('badge').setAttribute('aria-label', `${unread} ${plural(unread, 'message non lu', 'messages non lus')}`);
   document.title = unread ? `(${unread}) VibeChat` : 'VibeChat';
   setBadge(unread);
+  const waiting = admin ? admin.waiting() : 0;
+  $('badge-admin').hidden = waiting === 0;
+  $('badge-admin').textContent = String(waiting);
+  $('badge-admin').setAttribute('aria-label', `${waiting} ${plural(waiting, 'compte en attente', 'comptes en attente')}`);
 }
 
 /** Pastille sur l'icône de l'app installée. */
@@ -1414,6 +1495,10 @@ function renderProfile() {
   const items = sortedFriends().map((f) => contactItem(f));
   if (!items.length) items.push(emptyItem('profile', 'Aucun contact pour l\'instant', 'Partage ton code ami pour commencer.'));
   reconcile($('me-contacts'), items);
+
+  const waiting = admin ? admin.waiting() : 0;
+  $('btn-admin').hidden = !admin;
+  $('btn-admin').textContent = waiting ? `Administration (${waiting} en attente)` : 'Administration';
 
   const notif = push?.state();
   $('notif').hidden = !notif;
@@ -3355,7 +3440,7 @@ function setupStaticUi() {
 
   $('btn-login').addEventListener('click', login);
   $('login-window').addEventListener('click', () => loginWithWindow($('login-window')));
-  $('fatal-logout').addEventListener('click', leave);
+  $('fatal-logout').addEventListener('click', () => leave());
   $('btn-logout').addEventListener('click', logout);
   $('btn-new').addEventListener('click', openNewMessage);
   $('btn-add').addEventListener('click', () => openAdd());
@@ -3366,6 +3451,7 @@ function setupStaticUi() {
   $('btn-share').addEventListener('click', shareCode);
   $('btn-regen').addEventListener('click', regenerateCode);
   $('btn-blocked').addEventListener('click', openBlocked);
+  $('btn-admin').addEventListener('click', () => { if (admin) admin.open(); });
   $('f-notif').addEventListener('change', toggleNotifications);
 
   $('file-photo').addEventListener('change', (e) => {
@@ -3437,6 +3523,29 @@ function loadCalls() {
     if (S) calls.sync(S.pairs);
     render();
   }).catch((e) => console.warn('Appels indisponibles :', e));
+}
+
+// ═════════════ Administration (admin.js) ═════════════
+
+/** Le serveur accepte cette lecture pour l'administrateur seulement. */
+const provesAdmin = () => getDocFromServer(ref.adminProof()).then(() => true, () => false);
+
+async function loadAdmin(uid) {
+  if (!await provesAdmin()) return;
+  try {
+    const module = await import('./admin.js');
+    if (S?.uid !== uid) return;
+    admin = module.createAdmin({
+      h, ref, toast, busy, ask, sheet, explain, norm, reconcile, skeleton, emptyItem, avatar, avatarSig, copyText,
+      listen, stop, render, setDoc, deleteDoc, getDoc, getDocs, serverTimestamp, serverNow, millis, requireOnline,
+      fDate: fDateYear,
+      me: () => S?.uid,
+      learn: (id, profile) => { if (S && !subs.has(`user:${id}`)) S.people.set(id, profile); },
+    });
+    render();
+  } catch (e) {
+    console.warn('Panneau d\'administration indisponible :', e);
+  }
 }
 
 // ═════════════ Notifications (push.js) ═════════════

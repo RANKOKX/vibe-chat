@@ -490,6 +490,12 @@ input.code-input { min-height: 56px; font-size: 20px; font-weight: 700; letter-s
 .checks label.row { cursor: pointer; }
 button.row { text-align: left; }
 .row-wrap > .btn { margin-right: 12px; }
+.row-wrap.two { flex-wrap: wrap; padding-bottom: 10px; }
+.row-wrap.two > .row { flex: 1 0 100%; }
+.row-wrap.two > .btn { flex: 1; margin: 0 4px 0 12px; }
+.row-wrap.two > .btn:last-child { margin: 0 4px 0 6px; }
+.row-sub.barred { color: var(--danger); }
+.uid { padding: 12px 14px; border-radius: 12px; background: var(--soft); font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 15px; overflow-wrap: anywhere; user-select: all; -webkit-user-select: all; }
 button.row:disabled { cursor: default; }
 
 /* ── Appels ── */

@@ -13,6 +13,7 @@ Le site est prévu pour `https://rankokx.github.io/vibe-chat/`. Il demande iOS 1
 | `app.js` | L'application |
 | `calls.js` | Appels audio et vidéo, chargés à part : s'ils échouent, le reste continue |
 | `push.js` | Notifications, chargées à part. Contient l'adresse du relais (`RELAY`) |
+| `admin.js` | Panneau d'administration, chargé seulement pour l'administrateur |
 | `relais/api/notify.mjs` | Relais de notifications, à installer hors de GitHub Pages (étape 7) |
 | `firebase.js` | Configuration et initialisation de Firebase |
 | `firestore.rules` | Règles de sécurité, à publier dans la console Firebase |
@@ -86,7 +87,22 @@ Sur iPhone (iOS 16.4 ou plus récent), chacun ajoute VibeChat à l'écran d'accu
 
 ### Publier une mise à jour
 
-Envoie les fichiers modifiés et augmente `VERSION` en haut de `sw.js` (et de `app.js` pour l'affichage). En ligne, l'app charge toujours les fichiers du site : la nouvelle version apparaît au prochain chargement. Si `firestore.rules` change, republie-le dans la console **avant** d'envoyer les fichiers : GitHub ne le fait pas. Les règles 1.1.0 acceptent aussi l'app 1.0.2.
+Envoie les fichiers modifiés et augmente `VERSION` en haut de `sw.js` (et de `app.js` pour l'affichage). En ligne, l'app charge toujours les fichiers du site : la nouvelle version apparaît au prochain chargement. Si `firestore.rules` change, republie-le dans la console **avant** d'envoyer les fichiers : GitHub ne le fait pas. Les règles 1.2.0 acceptent aussi l'app 1.1.0.
+
+## Administration
+
+Le compte Google administrateur est écrit une seule fois, dans la fonction `isAdmin()` de `firestore.rules`. Pour en changer, modifie cette adresse et republie les règles. L'app ne la contient pas : elle demande au serveur si le compte connecté est administrateur.
+
+Dans **Profil**, **Administration** permet de :
+
+- voir tous les comptes, du plus récent au plus ancien, avec leur date d'inscription et leur dernière visite ;
+- **bannir** un compte : il est déconnecté aussitôt et le serveur lui refuse toute lecture et tout envoi, même avec une app modifiée. Ses amis gardent la conversation et ses anciens messages ;
+- **autoriser** de nouveau un compte banni : il retrouve tout ;
+- **valider les nouveaux comptes** : une fois ce réglage activé, un nouvel arrivant attend un accord avant d'entrer. Les comptes existants ne sont pas concernés.
+
+L'administrateur ne voit ni les messages, ni les codes amis, ni les adresses e-mail dans l'app. Pour retrouver une adresse, touche un compte, copie son identifiant et cherche-le dans la console Firebase, **Authentication**.
+
+Une personne bannie peut revenir avec un autre compte Google : si le lien a fuité, active la validation des nouveaux comptes.
 
 ## Modèle de données
 
@@ -94,13 +110,15 @@ Les heures sont toujours celles du serveur.
 
 | Chemin | Contenu | Lecture | Écriture |
 |---|---|---|---|
-| `users/{uid}` | `name`, `bio`, `photoURL`, `photoV`, `createdAt`, `updatedAt` | connecté, un profil à la fois | son propriétaire |
+| `users/{uid}` | `name`, `bio`, `photoURL`, `photoV`, `createdAt`, `updatedAt` | connecté, un profil à la fois ; l'administrateur les liste | son propriétaire |
 | `users/{uid}/private/account` | `code`, `updatedAt` | soi seul | soi, avec `codes/` dans la même opération |
 | `users/{uid}/friends/{ami}` | `by`, `code`, `since` | soi seul | l'un des deux amis, toujours des deux côtés |
 | `users/{uid}/blocks/{bloqué}` | `at` | soi seul | soi |
 | `codes/{CODE}` | `uid`, `createdAt` | connecté, un code à la fois | son propriétaire |
 | `photos/{uid}` | `data` (JPEG base64), `v`, `updatedAt` | connecté | son propriétaire, 200 000 caractères au plus |
-| `presence/{uid}` | `online`, `lastSeen` | ses amis | soi |
+| `presence/{uid}` | `online`, `lastSeen` | ses amis et l'administrateur | soi |
+| `barred/{uid}` | `state` (`banned` ou `waiting`), `at`. Présent : compte sans accès | soi et l'administrateur | l'administrateur ; un nouveau compte peut se mettre en attente |
+| `settings/approval` | `at`. Présent : les nouveaux comptes sont validés un par un | connecté | l'administrateur |
 | `users/{uid}/push/{appareil}` | adresse et clés de notification d'un appareil, `at` | soi et ses amis | soi |
 | `conversations/{uidA_uidB}` | `members`, `createdAt`, `last`, `unread`, `readAt`, et selon l'usage `eph`, `inside`, `call` | les deux membres | les deux membres, selon l'action |
 | `conversations/…/messages/{id}` | `from`, `kind`, `text`, `w`, `h`, `likes`, `deleted`, `at`, et selon l'usage `reply`, `dur`, `wave` | les deux membres | l'auteur ; chacun gère sa réaction |
@@ -134,6 +152,7 @@ Détails : [documentation Firebase](https://firebase.google.com/docs/auth/web/re
 **Quotas gratuits par jour** : 50 000 lectures, 20 000 écritures, 20 000 suppressions ; 1 Gio stocké et 10 Gio de trafic par mois.
 
 - Un message coûte 2 écritures, 1 de plus quand il est lu, et environ 2 pour « en train d'écrire ». Cela fait autour de 4 000 messages par jour pour tout le projet.
+- Chaque demande au serveur vérifie que le compte n'est pas banni, ce qui compte 1 lecture de plus.
 - La présence coûte 1 écriture par minute et par personne ayant l'app ouverte, et 1 lecture pour chaque ami connecté.
 - Les images prennent la place : à la taille maximale, environ 2 000 remplissent la base.
 
@@ -172,4 +191,5 @@ Quand un quota est atteint, l'app le dit. Les compteurs repartent à zéro chaqu
 13. Chat éphémère : l'activer, lire à deux, quitter à deux, vérifier que tout a disparu.
 14. Appel audio puis vidéo, d'abord en Wi-Fi, puis avec un téléphone en 4G ou 5G.
 15. Groupe à trois : messages, « Vu par… », retrait d'un membre, départ.
-16. Notifications : app sur l'écran d'accueil, case cochée, app fermée, message envoyé par l'autre.
+16. Administration : bannir un compte de test pendant qu'il a l'app ouverte, vérifier qu'il est déconnecté, puis l'autoriser de nouveau.
+17. Notifications : app sur l'écran d'accueil, case cochée, app fermée, message envoyé par l'autre.
