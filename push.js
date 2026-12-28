@@ -12,7 +12,7 @@
 
 // Adresse du relais, par exemple 'https://mon-relais.vercel.app/api/notify'.
 // Vide : seul le chemin 1 fonctionne (voir « Notifications » dans README.md).
-const RELAY = '';
+const RELAY = 'https://vibe-chat-relais.vercel.app/api/notify';
 
 const STORE = 'vibechat-push';
 const DAY = 86_400_000;
