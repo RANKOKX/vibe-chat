@@ -17,26 +17,31 @@
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="stylesheet" href="style.css">
 <link rel="modulepreload" href="firebase.js">
+<link rel="modulepreload" href="https://www.gstatic.com/firebasejs/13.5.1/firebase-app.js">
+<link rel="modulepreload" href="https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js">
+<link rel="modulepreload" href="https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js">
 </head>
 <body>
 
-<!-- Chargement -->
-<div id="splash" class="screen">
+<!-- Chargement : seulement si une session est déjà ouverte sur cet appareil -->
+<div id="splash" class="screen" hidden>
   <img src="icon.svg" alt="" width="84" height="84" class="logo">
   <p id="splash-text" role="status">Chargement…</p>
   <button id="splash-retry" class="btn" type="button" hidden onclick="location.reload()">Recharger la page</button>
-  <noscript><p>VibeChat a besoin de JavaScript pour fonctionner.</p></noscript>
 </div>
 
-<!-- Connexion -->
-<main id="login" class="screen" hidden>
+<!-- Connexion : affichée d'office, sans attendre Firebase ni le réseau -->
+<main id="login" class="screen">
   <div class="login-mark">
     <img src="icon.svg" alt="" width="104" height="104" class="logo">
     <h1>VibeChat</h1>
     <p>Partage ton code ami, ajoute les tiens, et discutez en privé.</p>
   </div>
   <div class="login-actions">
+    <noscript><p class="notice error">VibeChat a besoin de JavaScript pour fonctionner.</p></noscript>
     <p id="login-error" class="notice error" role="alert" hidden></p>
+    <p id="login-hint" class="notice" role="status" hidden></p>
+    <button id="login-reload" class="btn wide" type="button" hidden onclick="location.reload()">Recharger la page</button>
     <button id="btn-login" class="btn primary wide" type="button">
       <img src="https://www.gstatic.com/firebasejs/ui/2.0.0/images/auth/google.svg" alt="" width="20" height="20" class="g-mark" onerror="this.remove()">
       <span>Continuer avec Google</span>
@@ -44,6 +49,39 @@
     <p class="fine">Ton adresse e-mail n'est jamais montrée aux autres.</p>
   </div>
 </main>
+
+<script>
+  // Premier affichage et filet de sécurité. Ce script ne dépend de rien : il
+  // fonctionne même si app.js ou Firebase ne se chargent jamais.
+  (function () {
+    var get = function (id) { return document.getElementById(id); };
+    var known = false;
+    try { known = localStorage.getItem('vibechat-session') === '1'; } catch (e) { /* stockage bloqué */ }
+    if (known) { get('splash').hidden = false; get('login').hidden = true; }
+
+    // app.js met window.vibeReady à vrai dès qu'il prend la main.
+    window.vibeFail = function (text) {
+      if (window.vibeReady) return;
+      get('splash').hidden = true;
+      get('login').hidden = false;
+      get('login-hint').hidden = true;
+      get('login-error').textContent = text;
+      get('login-error').hidden = false;
+      get('login-reload').hidden = false;
+    };
+    window.addEventListener('error', function () {
+      window.vibeFail('VibeChat n\'a pas pu démarrer. Recharge la page. Si ça continue, mets ton iPhone à jour (iOS 15.4 au minimum).');
+    });
+    setTimeout(function () {
+      window.vibeFail('Le chargement est plus long que prévu. Vérifie ta connexion internet, ou recharge la page.');
+    }, 8000);
+    get('btn-login').addEventListener('click', function () {
+      if (window.vibeReady || !get('login-error').hidden) return;
+      get('login-hint').textContent = 'La connexion se prépare. Encore un instant…';
+      get('login-hint').hidden = false;
+    });
+  })();
+</script>
 
 <!-- Blocage : configuration absente, règles non publiées, réseau coupé… -->
 <main id="fatal" class="screen" hidden>
@@ -176,14 +214,6 @@
 <input id="file-image" type="file" accept="image/*" hidden>
 <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
 
-<script>
-  // Si un module ne se charge pas (réseau coupé à la première visite), on le dit.
-  function loadFailed() {
-    document.getElementById('splash-text').textContent =
-      'VibeChat n\'a pas pu se charger. Vérifie ta connexion internet, puis recharge la page.';
-    document.getElementById('splash-retry').hidden = false;
-  }
-</script>
-<script type="module" src="app.js" onerror="loadFailed()"></script>
+<script type="module" src="app.js" onerror="vibeFail('VibeChat n\'a pas pu se charger. Vérifie ta connexion internet, puis recharge la page.')"></script>
 </body>
 </html>

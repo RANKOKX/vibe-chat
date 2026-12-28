@@ -3,16 +3,16 @@
 // toujours inséré avec textContent, jamais avec innerHTML.
 
 import {
-  auth, db, isConfigured,
+  auth, google, db, isConfigured,
   GoogleAuthProvider, signInWithPopup, signInWithRedirect, getRedirectResult,
-  onAuthStateChanged, signOut,
+  onAuthStateChanged, signOut, updateCurrentUser,
   collection, doc, getDoc, getDocFromCache, getDocFromServer, setDoc, updateDoc,
   onSnapshot, query, where, orderBy, limit, startAfter, writeBatch, runTransaction,
   serverTimestamp, increment, deleteField, terminate, clearIndexedDbPersistence,
   waitForPendingWrites,
 } from './firebase.js';
 
-const VERSION = '1.0.0';
+const VERSION = '1.0.1';
 
 const MAX = {
   name: 40,
@@ -357,8 +357,10 @@ function stopPrefix(prefix) {
 let S = null; // session de l'utilisateur connecté
 let chat = null; // conversation ouverte
 let sessionId = 0;
+let splashTimer = null;
 
 function showScreen(name) {
+  if (name !== 'splash') clearTimeout(splashTimer);
   for (const id of ['splash', 'login', 'fatal', 'app']) $(id).hidden = id !== name;
 }
 
@@ -371,9 +373,59 @@ function showFatal(title, text, { retry, canLogout = false } = {}) {
   showScreen('fatal');
 }
 
-function loginError(text) {
+/** Écran d'attente. S'il dure, il l'explique et propose de recharger. */
+function showSplash(text) {
+  $('splash-text').textContent = text;
+  $('splash-retry').hidden = true;
+  showScreen('splash');
+  clearTimeout(splashTimer);
+  splashTimer = setTimeout(() => {
+    $('splash-text').textContent = 'C\'est plus long que prévu. Vérifie ta connexion internet.';
+    $('splash-retry').hidden = false;
+  }, 8000);
+}
+
+function loginError(text, reload = false) {
   $('login-error').textContent = text;
   $('login-error').hidden = !text;
+  $('login-reload').hidden = !reload;
+  if (text) loginHint('');
+}
+
+function loginHint(text) {
+  $('login-hint').textContent = text;
+  $('login-hint').hidden = !text;
+}
+
+/** Abandonne une attente trop longue : un message vaut mieux qu'un écran figé. */
+const within = (ms, promise) => Promise.race([promise, wait(ms).then(() => {
+  throw new UserError('Le serveur met trop de temps à répondre. Vérifie ta connexion internet.');
+})]);
+
+// Retient seulement qu'une session est ouverte ici, pour choisir le premier
+// écran sans attendre Firebase. La vraie session reste gérée par Firebase Auth.
+function rememberSession(open) {
+  try {
+    if (open) localStorage.setItem('vibechat-session', '1');
+    else localStorage.removeItem('vibechat-session');
+  } catch { /* stockage bloqué */ }
+}
+
+// Sur iPhone, la fenêtre Google ne peut s'ouvrir que si son cadre est déjà chargé
+// au moment de l'appui. On le prépare donc à l'avance, sans bloquer l'écran.
+let googleReady = false;
+let loginWanted = false; // appui reçu avant que la fenêtre soit prête
+
+function prepareGoogle() {
+  const late = setTimeout(() => {
+    loginError('Google met trop de temps à répondre. Vérifie ta connexion, désactive ton bloqueur de contenu pour ce site, puis recharge la page.', true);
+  }, 12_000);
+  google.authStateReady().then(() => {
+    googleReady = true;
+    clearTimeout(late);
+    if ($('login-error').textContent.startsWith('Google met trop de temps')) loginError('');
+    if (loginWanted) loginHint('C\'est prêt. Appuie de nouveau sur « Continuer avec Google ».');
+  });
 }
 
 const REDIRECT_FLAG = 'vibechat-redirect';
@@ -391,22 +443,40 @@ const flag = {
 async function login() {
   const button = $('btn-login');
   if (button.disabled) return;
+  if (!googleReady) {
+    loginWanted = true;
+    if ($('login-error').hidden) loginHint('La fenêtre Google se prépare. Encore un instant…');
+    return;
+  }
+  loginWanted = false;
   loginError('');
+  loginHint('');
   button.disabled = true;
   button.classList.add('busy');
+  const release = () => { button.disabled = false; button.classList.remove('busy'); };
+  // Aucune réponse alors que la page est restée au premier plan : on rend la main.
+  const guard = setTimeout(() => {
+    if (document.visibilityState !== 'visible' || !document.hasFocus()) return;
+    release();
+    loginError('La connexion n\'a pas abouti. Autorise les fenêtres pop-up pour ce site et réessaie, ou recharge la page.', true);
+  }, 15_000);
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({ prompt: 'select_account' });
   try {
-    await signInWithPopup(auth, provider);
+    const result = await signInWithPopup(google, provider);
+    clearTimeout(guard);
+    showSplash('Connexion…');
+    await within(20_000, updateCurrentUser(auth, result.user));
     // La suite se passe dans onAuthStateChanged.
   } catch (e) {
+    if (!$('splash').hidden) showScreen('login');
     const noPopup = ['auth/popup-blocked', 'auth/operation-not-supported-in-this-environment'];
     if (noPopup.includes(e.code)) {
       // Fenêtre impossible (réglage de Safari, navigateur intégré) : on passe
       // par une redirection complète.
       try {
         flag.set();
-        await signInWithRedirect(auth, provider);
+        await signInWithRedirect(google, provider);
         return;
       } catch (e2) {
         flag.take();
@@ -418,8 +488,8 @@ async function login() {
       loginError(explain(e));
     }
   } finally {
-    button.disabled = false;
-    button.classList.remove('busy');
+    clearTimeout(guard);
+    release();
   }
 }
 
@@ -434,11 +504,11 @@ async function logout() {
 }
 
 async function leave() {
-  $('splash-text').textContent = 'Déconnexion…';
-  showScreen('splash');
+  showSplash('Déconnexion…');
   if (S) await Promise.race([beat(false), wait(1500)]);
   await Promise.race([waitForPendingWrites(db).catch(() => {}), wait(2500)]);
   endSession();
+  rememberSession(false);
   try {
     await signOut(auth);
     // On efface aussi la copie locale des messages (utile sur un appareil partagé).
@@ -452,8 +522,10 @@ async function leave() {
 
 /** Le résultat de redirection doit être lu une fois, même s'il est vide. */
 async function reportRedirect(redirect) {
-  const { error } = await redirect;
-  if (error) {
+  const { error, done } = await redirect;
+  if (done) {
+    flag.take();
+  } else if (error) {
     flag.take();
     console.error(error);
     loginError(explain(error));
@@ -474,13 +546,34 @@ function start() {
     return;
   }
 
-  const redirect = getRedirectResult(auth).then(() => ({}), (error) => ({ error }));
+  // L'écran de connexion est déjà visible (index.html) : rien ici ne le retarde.
+  loginWanted = !$('login-hint').hidden;
+  loginError('');
+  prepareGoogle();
+
+  const redirect = getRedirectResult(google)
+    .then(async (result) => {
+      if (!result) return {};
+      await updateCurrentUser(auth, result.user);
+      return { done: true };
+    })
+    .catch((error) => ({ error }));
+
+  // Session illisible (stockage de l'iPhone bloqué) : on montre quand même l'écran.
+  const late = setTimeout(() => {
+    showScreen('login');
+    loginError('La vérification de ta session est plus longue que prévu. Recharge la page si rien ne change.', true);
+  }, 6000);
+
   onAuthStateChanged(auth, (user) => {
+    clearTimeout(late);
+    if ($('login-error').textContent.startsWith('La vérification de ta session')) loginError('');
     if (user) {
       flag.take();
       startSession(user);
     } else {
       endSession();
+      rememberSession(false);
       showScreen('login');
       reportRedirect(redirect);
     }
@@ -508,11 +601,10 @@ async function startSession(user) {
   if (S && S.uid === user.uid) return;
   endSession();
   const id = ++sessionId;
-  $('splash-text').textContent = 'Chargement…';
-  showScreen('splash');
+  showSplash('Chargement…');
 
   try {
-    await ensureProfile(user);
+    await within(20_000, ensureProfile(user));
   } catch (e) {
     if (id !== sessionId) return;
     console.error(e);
@@ -521,7 +613,7 @@ async function startSession(user) {
       denied
         ? 'Les règles de sécurité ne sont pas publiées, ou pas à jour. Publie le contenu de firestore.rules dans la console Firebase, puis réessaie.'
         : `${explain(e)} Si l'app vient d'être installée, vérifie aussi que la base Firestore est créée.`,
-      { retry: () => { S = null; startSession(user); }, canLogout: true });
+      { retry: e instanceof UserError ? () => location.reload() : () => { S = null; startSession(user); }, canLogout: true });
     return;
   }
   if (id !== sessionId) return;
@@ -570,6 +662,7 @@ async function startSession(user) {
 
   syncPeople();
   startPresence();
+  rememberSession(true);
   showScreen('app');
   route();
 }
@@ -2239,4 +2332,10 @@ function registerServiceWorker() {
     .catch((e) => console.warn('Service worker non installé :', e));
 }
 
-start();
+try {
+  start();
+  window.vibeReady = true; // le filet de sécurité de index.html s'arrête ici
+} catch (e) {
+  console.error(e);
+  window.vibeFail('VibeChat n\'a pas pu démarrer. Recharge la page. Si ça continue, vide les données de ce site dans les réglages de Safari.');
+}

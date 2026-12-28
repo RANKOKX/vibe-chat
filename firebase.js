@@ -4,7 +4,10 @@
 // Ces valeurs ne sont pas secrètes : la protection vient de firestore.rules.
 
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-app.js';
-import { getAuth } from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js';
+import {
+  initializeAuth, indexedDBLocalPersistence, browserLocalPersistence, browserSessionPersistence,
+  inMemoryPersistence, browserPopupRedirectResolver,
+} from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js';
 import {
   initializeFirestore, persistentLocalCache, persistentMultipleTabManager,
 } from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js';
@@ -22,13 +25,26 @@ const firebaseConfig = {
 export const isConfigured = ['apiKey', 'authDomain', 'projectId', 'appId']
   .every((k) => firebaseConfig[k] && !firebaseConfig[k].startsWith('REMPL'));
 
-export let auth = null;
+export let auth = null; // la session de l'utilisateur
+export let google = null; // sert uniquement à ouvrir la fenêtre Google
 export let db = null;
 
 if (isConfigured) {
   const app = initializeApp(firebaseConfig);
-  auth = getAuth(app); // session conservée entre les visites
+  // Deux instances, et c'est voulu. Sur iPhone, une instance capable d'ouvrir la
+  // fenêtre Google attend le cadre de Google (jusqu'à une minute si le réseau est
+  // lent) avant de dire si quelqu'un est connecté : la page restait blanche.
+  // « auth » lit donc la session sans attendre Google, et « google » prépare la
+  // fenêtre à part.
+  auth = initializeAuth(app, {
+    persistence: [indexedDBLocalPersistence, browserLocalPersistence, browserSessionPersistence],
+  });
+  google = initializeAuth(initializeApp(firebaseConfig, 'google'), {
+    persistence: inMemoryPersistence,
+    popupRedirectResolver: browserPopupRedirectResolver,
+  });
   auth.languageCode = 'fr';
+  google.languageCode = 'fr';
   // Cache local : ouverture rapide, et les messages écrits hors connexion
   // partent au retour du réseau.
   db = initializeFirestore(app, {
@@ -38,7 +54,7 @@ if (isConfigured) {
 
 export {
   GoogleAuthProvider, signInWithPopup, signInWithRedirect, getRedirectResult,
-  onAuthStateChanged, signOut,
+  onAuthStateChanged, signOut, updateCurrentUser,
 } from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js';
 
 export {
