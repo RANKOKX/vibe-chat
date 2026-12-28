@@ -1,0 +1,378 @@
+rules_version = '2';
+
+// VibeChat : règles de sécurité Firestore.
+// Principe : tout est refusé par défaut, chaque écriture de app.js a sa règle ici.
+//
+// Deux invariants tiennent toute la sécurité :
+//   1. une amitié existe toujours des deux côtés, ou d'aucun ;
+//   2. un blocage supprime l'amitié et empêche de la recréer.
+// Envoyer un message, réagir, voir la présence ou écrire « en train d'écrire »
+// ne demande donc qu'une seule vérification : « sommes-nous amis ? »
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ───────────── Outils ─────────────
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function me() {
+      return request.auth.uid;
+    }
+
+    function isMe(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    function areFriends(a, b) {
+      return exists(/databases/$(database)/documents/users/$(a)/friends/$(b));
+    }
+
+    function areFriendsAfter(a, b) {
+      return existsAfter(/databases/$(database)/documents/users/$(a)/friends/$(b));
+    }
+
+    function hasBlocked(a, b) {
+      return exists(/databases/$(database)/documents/users/$(a)/blocks/$(b));
+    }
+
+    // L'identifiant d'une conversation est « uidA_uidB », uid triés.
+    function isMember(cid) {
+      return signedIn() && request.auth.uid in cid.split('_');
+    }
+
+    function otherMember(members) {
+      return members[0] == request.auth.uid ? members[1] : members[0];
+    }
+
+    // ───────────── Profils publics ─────────────
+
+    match /users/{uid} {
+
+      function validProfile(d) {
+        return d.keys().hasOnly(['name', 'bio', 'photoURL', 'photoV', 'createdAt', 'updatedAt'])
+          && d.keys().hasAll(['name', 'bio', 'photoURL', 'photoV', 'createdAt', 'updatedAt'])
+          && d.name is string && d.name.size() >= 1 && d.name.size() <= 40
+          && d.bio is string && d.bio.size() <= 150
+          && d.photoURL is string && d.photoURL.size() <= 1000
+          && (d.photoURL == '' || d.photoURL.matches('https://[a-z0-9-]+[.]googleusercontent[.]com/.*'))
+          && d.photoV is int && d.photoV >= 0
+          && d.updatedAt == request.time;
+      }
+
+      // photoV = 0 : photo Google. photoV > 0 : photo personnalisée dans photos/{uid}.
+      function photoMatches(v) {
+        return v == 0
+          ? !existsAfter(/databases/$(database)/documents/photos/$(uid))
+          : getAfter(/databases/$(database)/documents/photos/$(uid)).data.v == v;
+      }
+
+      // Lecture d'un profil à la fois : il faut déjà connaître l'uid, obtenu
+      // par un code ami. Lister les profils est interdit.
+      allow get: if signedIn();
+
+      allow create: if isMe(uid)
+        && validProfile(request.resource.data)
+        && request.resource.data.photoV == 0
+        && request.resource.data.createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/users/$(uid)/private/account);
+
+      allow update: if isMe(uid)
+        && validProfile(request.resource.data)
+        && request.resource.data.createdAt == resource.data.createdAt
+        && (request.resource.data.photoV == resource.data.photoV
+            || photoMatches(request.resource.data.photoV));
+
+      // ── Mon code ami : visible par moi seul ──
+      match /private/{docId} {
+        allow get: if isMe(uid);
+
+        allow create, update: if isMe(uid)
+          && docId == 'account'
+          && request.resource.data.keys().hasOnly(['code', 'updatedAt'])
+          && request.resource.data.keys().hasAll(['code', 'updatedAt'])
+          && request.resource.data.updatedAt == request.time
+          && request.resource.data.code is string
+          && request.resource.data.code.matches('[A-Z0-9]{15}')
+          && getAfter(/databases/$(database)/documents/codes/$(request.resource.data.code)).data.uid == uid
+          && (resource == null
+              || (resource.data.code != request.resource.data.code
+                  && !existsAfter(/databases/$(database)/documents/codes/$(resource.data.code))));
+      }
+
+      // ── Amis : users/{uid}/friends/{fid} ──
+      match /friends/{fid} {
+        allow read: if isMe(uid);
+
+        // Ajout direct : je crée les deux côtés d'un coup, en prouvant que je
+        // connais le code ami actuel de l'autre personne.
+        allow create: if signedIn()
+          && uid != fid
+          && (me() == uid || me() == fid)
+          && request.resource.data.keys().hasOnly(['by', 'code', 'since'])
+          && request.resource.data.keys().hasAll(['by', 'code', 'since'])
+          && request.resource.data.by == me()
+          && request.resource.data.since == request.time
+          && request.resource.data.code is string
+          && request.resource.data.code.matches('[A-Z0-9]{15}')
+          && get(/databases/$(database)/documents/codes/$(request.resource.data.code)).data.uid
+               == (me() == uid ? fid : uid)
+          && areFriendsAfter(fid, uid)
+          && !hasBlocked(uid, fid)
+          && !hasBlocked(fid, uid);
+
+        // Retrait : l'un ou l'autre peut rompre, toujours des deux côtés.
+        allow delete: if signedIn()
+          && (me() == uid || me() == fid)
+          && !areFriendsAfter(fid, uid);
+      }
+
+      // ── Personnes que j'ai bloquées : visibles par moi seul ──
+      match /blocks/{bid} {
+        allow read: if isMe(uid);
+
+        allow create: if isMe(uid)
+          && bid != uid
+          && request.resource.data.keys().hasOnly(['at'])
+          && request.resource.data.at == request.time
+          && !areFriendsAfter(uid, bid)
+          && !areFriendsAfter(bid, uid);
+
+        allow delete: if isMe(uid);
+      }
+    }
+
+    // ───────────── Photos de profil personnalisées ─────────────
+
+    match /photos/{uid} {
+      allow get: if signedIn();
+
+      allow create, update: if isMe(uid)
+        && request.resource.data.keys().hasOnly(['data', 'v', 'updatedAt'])
+        && request.resource.data.keys().hasAll(['data', 'v', 'updatedAt'])
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.data is string
+        && request.resource.data.data.size() > 0
+        && request.resource.data.data.size() <= 200000
+        && request.resource.data.v is int && request.resource.data.v > 0
+        && getAfter(/databases/$(database)/documents/users/$(uid)).data.photoV == request.resource.data.v;
+
+      allow delete: if isMe(uid)
+        && getAfter(/databases/$(database)/documents/users/$(uid)).data.photoV == 0;
+    }
+
+    // ───────────── Codes amis ─────────────
+    // L'identifiant du document est le code : l'unicité est donc garantie.
+
+    match /codes/{code} {
+      allow get: if signedIn();
+
+      allow create: if signedIn()
+        && code.matches('[A-Z0-9]{15}')
+        && request.resource.data.keys().hasOnly(['uid', 'createdAt'])
+        && request.resource.data.uid == me()
+        && request.resource.data.createdAt == request.time
+        && getAfter(/databases/$(database)/documents/users/$(me())/private/account).data.code == code;
+
+      allow delete: if signedIn()
+        && resource.data.uid == me()
+        && getAfter(/databases/$(database)/documents/users/$(me())/private/account).data.code != code;
+    }
+
+    // ───────────── Présence ─────────────
+
+    match /presence/{uid} {
+      allow get: if isMe(uid) || (signedIn() && areFriends(me(), uid));
+
+      allow create, update: if isMe(uid)
+        && request.resource.data.keys().hasOnly(['online', 'lastSeen'])
+        && request.resource.data.online is bool
+        && request.resource.data.lastSeen == request.time;
+    }
+
+    // ───────────── Conversations 1-à-1 ─────────────
+
+    match /conversations/{cid} {
+
+      allow get: if isMember(cid);
+      allow list: if signedIn() && me() in resource.data.members;
+
+      allow create: if isMember(cid)
+        && request.resource.data.keys().hasOnly(['members', 'createdAt', 'last', 'unread', 'readAt'])
+        && request.resource.data.keys().hasAll(['members', 'createdAt', 'last', 'unread', 'readAt'])
+        && request.resource.data.members is list
+        && request.resource.data.members.size() == 2
+        && request.resource.data.members[0] < request.resource.data.members[1]
+        && request.resource.data.members[0] + '_' + request.resource.data.members[1] == cid
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.last == null
+        && request.resource.data.unread.keys().hasOnly(request.resource.data.members)
+        && request.resource.data.unread[request.resource.data.members[0]] == 0
+        && request.resource.data.unread[request.resource.data.members[1]] == 0
+        && request.resource.data.readAt.keys().hasOnly(request.resource.data.members)
+        && request.resource.data.readAt[request.resource.data.members[0]] == request.time
+        && request.resource.data.readAt[request.resource.data.members[1]] == request.time
+        && areFriendsAfter(me(), otherMember(request.resource.data.members));
+
+      // Envoi : l'aperçu correspond au message créé dans le même lot, et le
+      // compteur de non-lus de l'autre augmente exactement de 1. L'amitié est
+      // vérifiée par la création du message.
+      function isSend() {
+        let before = resource.data;
+        let after = request.resource.data;
+        let other = otherMember(before.members);
+        return after.diff(before).affectedKeys().hasOnly(['last', 'unread'])
+          && after.unread.diff(before.unread).affectedKeys().hasOnly([other])
+          && after.unread[other] == before.unread[other] + 1
+          && after.last.keys().hasOnly(['id', 'from', 'kind', 'text', 'at'])
+          && after.last.keys().hasAll(['id', 'from', 'kind', 'text', 'at'])
+          && after.last.id is string
+          && after.last.id.matches('[A-Za-z0-9]{1,40}')
+          && after.last.from == me()
+          && after.last.at == request.time
+          && after.last.text is string
+          && after.last.text.size() <= 120
+          && sentNow(after.last);
+      }
+
+      // Le message n'existait pas avant ce lot, il existe après.
+      function sentNow(last) {
+        let m = getAfter(/databases/$(database)/documents/conversations/$(cid)/messages/$(last.id)).data;
+        return !exists(/databases/$(database)/documents/conversations/$(cid)/messages/$(last.id))
+          && m.from == last.from && m.kind == last.kind;
+      }
+
+      // Lecture : je remets mon compteur à zéro et je date ma lecture.
+      function isRead() {
+        let before = resource.data;
+        let after = request.resource.data;
+        return after.diff(before).affectedKeys().hasOnly(['unread', 'readAt'])
+          && after.unread.diff(before.unread).affectedKeys().hasOnly([me()])
+          && after.unread[me()] == 0
+          && after.readAt.diff(before.readAt).affectedKeys().hasOnly([me()])
+          && after.readAt[me()] == request.time;
+      }
+
+      // Suppression de mon dernier message : l'aperçu est vidé aussi.
+      function isErase() {
+        let before = resource.data;
+        let after = request.resource.data;
+        return after.diff(before).affectedKeys().hasOnly(['last'])
+          && before.last.from == me()
+          && after.last.diff(before.last).affectedKeys().hasOnly(['kind', 'text'])
+          && after.last.kind == 'deleted'
+          && after.last.text == ''
+          && getAfter(/databases/$(database)/documents/conversations/$(cid)/messages/$(before.last.id)).data.deleted == true;
+      }
+
+      allow update: if isMember(cid) && (isRead() || isSend() || isErase());
+
+      // ── Messages ──
+      match /messages/{mid} {
+        allow read: if isMember(cid);
+
+        function validMessage(d) {
+          return d.keys().hasOnly(['from', 'kind', 'text', 'w', 'h', 'likes', 'deleted', 'at'])
+            && d.keys().hasAll(['from', 'kind', 'text', 'w', 'h', 'likes', 'deleted', 'at'])
+            && d.from == me()
+            && d.at == request.time
+            && d.deleted == false
+            && d.likes is map && d.likes.size() == 0
+            && d.text is string
+            && d.w is int && d.h is int;
+        }
+
+        function validText(d) {
+          return d.kind == 'text'
+            && d.text.size() > 0 && d.text.size() <= 2000
+            && d.w == 0 && d.h == 0;
+        }
+
+        function validImage(d) {
+          return d.kind == 'image'
+            && d.text == ''
+            && d.w > 0 && d.w <= 4000 && d.h > 0 && d.h <= 4000
+            && existsAfter(/databases/$(database)/documents/conversations/$(cid)/media/$(mid));
+        }
+
+        // Le message doit devenir le dernier de la conversation, et l'autre
+        // membre doit être mon ami au moment de l'envoi.
+        function isLastAfter() {
+          let conv = getAfter(/databases/$(database)/documents/conversations/$(cid)).data;
+          return conv.last.id == mid && areFriends(me(), otherMember(conv.members));
+        }
+
+        allow create: if isMember(cid)
+          && validMessage(request.resource.data)
+          && (validText(request.resource.data) || validImage(request.resource.data))
+          && isLastAfter();
+
+        // ❤️ : je ne peux ajouter ou retirer que ma propre réaction.
+        function isLike() {
+          let before = resource.data;
+          let after = request.resource.data;
+          let ids = cid.split('_');
+          return before.deleted == false
+            && after.diff(before).affectedKeys().hasOnly(['likes'])
+            && after.likes.diff(before.likes).affectedKeys().hasOnly([me()])
+            && (!(me() in after.likes) || after.likes[me()] == true)
+            && areFriends(me(), otherMember(ids));
+        }
+
+        // Suppression : seulement mes messages, et le contenu est vidé.
+        function isDelete() {
+          let before = resource.data;
+          let after = request.resource.data;
+          return before.from == me()
+            && before.deleted == false
+            && after.diff(before).affectedKeys().hasOnly(['deleted', 'text', 'likes', 'w', 'h'])
+            && after.deleted == true
+            && after.text == ''
+            && after.likes.size() == 0
+            && after.w == 0 && after.h == 0;
+        }
+
+        allow update: if isMember(cid) && (isLike() || isDelete());
+      }
+
+      // ── Contenu des images, chargé seulement à l'affichage ──
+      match /media/{mid} {
+        function mediaIsNew() {
+          let m = getAfter(/databases/$(database)/documents/conversations/$(cid)/messages/$(mid)).data;
+          return !exists(/databases/$(database)/documents/conversations/$(cid)/messages/$(mid))
+            && m.from == me() && m.kind == 'image';
+        }
+
+        allow get: if isMember(cid);
+
+        allow create: if isMember(cid)
+          && request.resource.data.keys().hasOnly(['from', 'data', 'at'])
+          && request.resource.data.keys().hasAll(['from', 'data', 'at'])
+          && request.resource.data.from == me()
+          && request.resource.data.at == request.time
+          && request.resource.data.data is string
+          && request.resource.data.data.size() > 0
+          && request.resource.data.data.size() <= 500000
+          && mediaIsNew();
+
+        allow delete: if isMember(cid)
+          && resource.data.from == me()
+          && getAfter(/databases/$(database)/documents/conversations/$(cid)/messages/$(mid)).data.deleted == true;
+      }
+
+      // ── « En train d'écrire… » ──
+      match /typing/{uid} {
+        allow get: if isMember(cid);
+
+        allow create, update: if isMember(cid)
+          && isMe(uid)
+          && request.resource.data.keys().hasOnly(['on', 'at'])
+          && request.resource.data.on is bool
+          && request.resource.data.at == request.time
+          && areFriends(me(), otherMember(cid.split('_')));
+      }
+    }
+  }
+}

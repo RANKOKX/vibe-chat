@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<title>VibeChat</title>
+<meta name="description" content="VibeChat, la messagerie privée entre amis : ajoute quelqu'un avec son code et discutez en temps réel.">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="VibeChat">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="stylesheet" href="style.css">
+<link rel="modulepreload" href="firebase.js">
+</head>
+<body>
+
+<!-- Chargement -->
+<div id="splash" class="screen">
+  <img src="icon.svg" alt="" width="84" height="84" class="logo">
+  <p id="splash-text" role="status">Chargement…</p>
+  <button id="splash-retry" class="btn" type="button" hidden onclick="location.reload()">Recharger la page</button>
+  <noscript><p>VibeChat a besoin de JavaScript pour fonctionner.</p></noscript>
+</div>
+
+<!-- Connexion -->
+<main id="login" class="screen" hidden>
+  <div class="login-mark">
+    <img src="icon.svg" alt="" width="104" height="104" class="logo">
+    <h1>VibeChat</h1>
+    <p>Partage ton code ami, ajoute les tiens, et discutez en privé.</p>
+  </div>
+  <div class="login-actions">
+    <p id="login-error" class="notice error" role="alert" hidden></p>
+    <button id="btn-login" class="btn primary wide" type="button">
+      <img src="https://www.gstatic.com/firebasejs/ui/2.0.0/images/auth/google.svg" alt="" width="20" height="20" class="g-mark" onerror="this.remove()">
+      <span>Continuer avec Google</span>
+    </button>
+    <p class="fine">Ton adresse e-mail n'est jamais montrée aux autres.</p>
+  </div>
+</main>
+
+<!-- Blocage : configuration absente, règles non publiées, réseau coupé… -->
+<main id="fatal" class="screen" hidden>
+  <img src="icon.svg" alt="" width="84" height="84" class="logo">
+  <h1 id="fatal-title"></h1>
+  <p id="fatal-text"></p>
+  <div class="stack">
+    <button id="fatal-retry" class="btn primary wide" type="button">Réessayer</button>
+    <button id="fatal-logout" class="btn wide" type="button" hidden>Se déconnecter</button>
+  </div>
+</main>
+
+<!-- Application -->
+<div id="app" hidden>
+  <div id="offline" role="status" hidden>Hors connexion. Tes messages partiront au retour du réseau.</div>
+
+  <div class="panes">
+    <div class="side">
+      <main class="views">
+
+        <section id="view-messages" class="view" aria-labelledby="t-messages">
+          <header class="top">
+            <h1 id="t-messages">Messages</h1>
+            <button id="btn-new" class="icon-btn" type="button" aria-label="Nouveau message"></button>
+          </header>
+          <div class="search">
+            <span class="search-icon"></span>
+            <input id="search" type="search" placeholder="Rechercher" aria-label="Rechercher une conversation ou un contact" autocomplete="off" autocapitalize="off" enterkeyhint="search">
+          </div>
+          <div id="conv-list" class="list"></div>
+        </section>
+
+        <section id="view-contacts" class="view" aria-labelledby="t-contacts" hidden>
+          <header class="top">
+            <h1 id="t-contacts">Contacts</h1>
+            <button id="btn-add" class="icon-btn" type="button" aria-label="Ajouter un ami"></button>
+          </header>
+          <div id="contact-list" class="list"></div>
+        </section>
+
+        <section id="view-profil" class="view" aria-labelledby="t-profil" hidden>
+          <header class="top">
+            <h1 id="t-profil">Profil</h1>
+          </header>
+          <div class="profile">
+            <div class="profile-head">
+              <button id="btn-photo" class="photo-btn" type="button" aria-label="Changer ma photo de profil">
+                <span id="me-avatar"></span>
+                <span class="photo-badge"></span>
+              </button>
+              <h2 id="me-name"></h2>
+              <p id="me-bio"></p>
+              <p class="count"><strong id="me-count">0</strong> <span id="me-count-label">ami</span></p>
+              <button id="btn-edit" class="btn" type="button">Modifier le profil</button>
+            </div>
+
+            <div class="code-card">
+              <p class="code-label">Mon code ami</p>
+              <p id="me-code" class="code"></p>
+              <div class="code-actions">
+                <button id="btn-copy" type="button"><span></span>Copier</button>
+                <button id="btn-share" type="button"><span></span>Partager</button>
+                <button id="btn-regen" type="button"><span></span>Changer</button>
+              </div>
+            </div>
+
+            <h3>Mes contacts</h3>
+            <div id="me-contacts" class="list"></div>
+
+            <div class="stack">
+              <button id="btn-blocked" class="btn wide" type="button" hidden></button>
+              <button id="btn-logout" class="btn wide danger" type="button">Se déconnecter</button>
+            </div>
+            <p id="version" class="fine"></p>
+          </div>
+        </section>
+
+      </main>
+
+      <nav class="tabs" aria-label="Navigation principale">
+        <a href="#messages" data-tab="messages"><span class="tab-icon"></span><span>Messages</span><b id="badge" class="badge" hidden></b></a>
+        <a href="#contacts" data-tab="contacts"><span class="tab-icon"></span><span>Contacts</span></a>
+        <a href="#profil" data-tab="profil"><span class="tab-icon"></span><span>Profil</span></a>
+      </nav>
+    </div>
+
+    <section id="chat" class="chat" aria-label="Conversation">
+      <div id="chat-none" class="chat-none">
+        <p class="empty-title">Tes messages</p>
+        <p>Choisis une conversation dans la liste pour l'afficher ici.</p>
+      </div>
+
+      <div id="chat-box" class="chat-box" hidden>
+        <header class="chat-top">
+          <button id="chat-back" class="icon-btn" type="button" aria-label="Retour aux messages"></button>
+          <button id="chat-who" class="chat-who" type="button">
+            <span id="chat-avatar"></span>
+            <span class="chat-id">
+              <span id="chat-name" class="chat-name"></span>
+              <span id="chat-status" class="chat-status" aria-live="polite"></span>
+            </span>
+          </button>
+          <button id="chat-info" class="icon-btn" type="button" aria-label="Options du contact"></button>
+        </header>
+
+        <div class="msgs-wrap">
+          <div id="msgs" class="msgs" tabindex="0" aria-label="Messages"></div>
+          <button id="to-bottom" class="to-bottom" type="button" hidden></button>
+        </div>
+
+        <div id="chat-closed" class="chat-closed" hidden>
+          <p id="chat-closed-text"></p>
+          <button id="chat-closed-btn" class="btn" type="button"></button>
+        </div>
+
+        <form id="composer" class="composer" autocomplete="off">
+          <button id="btn-image" class="icon-btn round" type="button" aria-label="Envoyer une image"></button>
+          <div class="field">
+            <textarea id="input" rows="1" maxlength="2000" placeholder="Écris un message…" aria-label="Écrire un message" enterkeyhint="send"></textarea>
+            <span id="counter" class="counter" hidden></span>
+          </div>
+          <button id="btn-send" class="send" type="submit" aria-label="Envoyer" disabled></button>
+        </form>
+      </div>
+    </section>
+  </div>
+</div>
+
+<input id="file-photo" type="file" accept="image/*" hidden>
+<input id="file-image" type="file" accept="image/*" hidden>
+<div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+
+<script>
+  // Si un module ne se charge pas (réseau coupé à la première visite), on le dit.
+  function loadFailed() {
+    document.getElementById('splash-text').textContent =
+      'VibeChat n\'a pas pu se charger. Vérifie ta connexion internet, puis recharge la page.';
+    document.getElementById('splash-retry').hidden = false;
+  }
+</script>
+<script type="module" src="app.js" onerror="loadFailed()"></script>
+</body>
+</html>
