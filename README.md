@@ -1,6 +1,6 @@
 # VibeChat
 
-Messagerie privée 1-à-1 en temps réel, en français, pensée d'abord pour l'iPhone.
+Messagerie privée en temps réel, en français, pensée d'abord pour l'iPhone : à deux ou en petit groupe, avec textes, photos, vocaux, réponses, chat éphémère, appels et notifications.
 HTML, CSS et JavaScript sans build, reliés à Firebase Auth et Firestore (plan Spark gratuit).
 Le site est prévu pour `https://rankokx.github.io/vibe-chat/`. Il demande iOS 15.4 ou plus récent, ou un navigateur récent sur ordinateur et Android.
 
@@ -10,8 +10,11 @@ Le site est prévu pour `https://rankokx.github.io/vibe-chat/`. Il demande iOS 1
 |---|---|
 | `index.html` | Structure des écrans |
 | `style.css` | Apparence, modes clair et sombre |
-| `app.js` | Toute l'application |
-| `firebase.js` | Configuration et initialisation de Firebase, **seul fichier à modifier** |
+| `app.js` | L'application |
+| `calls.js` | Appels audio et vidéo, chargés à part : s'ils échouent, le reste continue |
+| `push.js` | Notifications, chargées à part. Contient l'adresse du relais (`RELAY`) |
+| `relais/api/notify.mjs` | Relais de notifications, à installer hors de GitHub Pages (étape 7) |
+| `firebase.js` | Configuration et initialisation de Firebase |
 | `firestore.rules` | Règles de sécurité, à publier dans la console Firebase |
 | `sw.js`, `manifest.webmanifest` | Installation sur l'écran d'accueil et ouverture hors connexion |
 | `icon.svg`, `icon-192.png`, `icon-512.png`, `icon-maskable-512.png`, `apple-touch-icon.png` | Icônes |
@@ -69,9 +72,21 @@ Dans `firebase.js`, remplace les six valeurs de `firebaseConfig` par celles de l
 
 Sur iPhone : ouvre l'adresse dans Safari, **Partager**, **Sur l'écran d'accueil**, puis connecte-toi **depuis l'app installée** (elle ne partage pas la session de Safari).
 
+### 7. Notifications, app fermée (relais gratuit)
+
+Apple, Google et Mozilla n'acceptent une notification que d'un serveur, et le plan Spark n'en fournit pas. Le dossier `relais` contient ce serveur : un seul petit fichier, qui transmet des notifications déjà chiffrées. Il ne peut pas les lire, n'a aucun mot de passe et n'accède pas à Firebase.
+
+1. Sur [vercel.com](https://vercel.com), connecte-toi avec GitHub (offre gratuite Hobby), puis **Add New**, **Project**, et importe `vibe-chat`.
+2. Dans **Root Directory**, choisis `relais`. Laisse le reste, puis **Deploy**.
+3. Copie l'adresse obtenue. Dans `push.js`, écris-la suivie de `/api/notify`, par exemple `const RELAY = 'https://vibe-chat-relais.vercel.app/api/notify';`, puis publie `push.js`.
+
+Sans relais, tout le reste de l'app fonctionne, mais une notification n'arrive que si VibeChat est encore ouverte en arrière-plan (ordinateur, Android). Sur iPhone, elle n'arrive pas. Si le site change d'adresse, modifie `SITES` dans `relais/api/notify.mjs`.
+
+Sur iPhone (iOS 16.4 ou plus récent), chacun ajoute VibeChat à l'écran d'accueil, l'ouvre depuis son icône, puis coche **Notifications** dans **Profil**. L'app l'explique aussi.
+
 ### Publier une mise à jour
 
-Envoie les fichiers modifiés et augmente `VERSION` en haut de `sw.js` (et de `app.js` pour l'affichage). En ligne, l'app charge toujours les fichiers du site : la nouvelle version apparaît au prochain chargement. Si `firestore.rules` change, republie-le dans la console : GitHub ne le fait pas.
+Envoie les fichiers modifiés et augmente `VERSION` en haut de `sw.js` (et de `app.js` pour l'affichage). En ligne, l'app charge toujours les fichiers du site : la nouvelle version apparaît au prochain chargement. Si `firestore.rules` change, republie-le dans la console **avant** d'envoyer les fichiers : GitHub ne le fait pas. Les règles 1.1.0 acceptent aussi l'app 1.0.2.
 
 ## Modèle de données
 
@@ -86,10 +101,14 @@ Les heures sont toujours celles du serveur.
 | `codes/{CODE}` | `uid`, `createdAt` | connecté, un code à la fois | son propriétaire |
 | `photos/{uid}` | `data` (JPEG base64), `v`, `updatedAt` | connecté | son propriétaire, 200 000 caractères au plus |
 | `presence/{uid}` | `online`, `lastSeen` | ses amis | soi |
-| `conversations/{uidA_uidB}` | `members`, `createdAt`, `last`, `unread`, `readAt` | les deux membres | les deux membres, selon l'action |
-| `conversations/…/messages/{id}` | `from`, `kind`, `text`, `w`, `h`, `likes`, `deleted`, `at` | les deux membres | l'auteur ; chacun gère sa réaction |
-| `conversations/…/media/{id}` | `from`, `data` (JPEG base64), `at` | les deux membres | l'auteur, 500 000 caractères au plus |
+| `users/{uid}/push/{appareil}` | adresse et clés de notification d'un appareil, `at` | soi et ses amis | soi |
+| `conversations/{uidA_uidB}` | `members`, `createdAt`, `last`, `unread`, `readAt`, et selon l'usage `eph`, `inside`, `call` | les deux membres | les deux membres, selon l'action |
+| `conversations/…/messages/{id}` | `from`, `kind`, `text`, `w`, `h`, `likes`, `deleted`, `at`, et selon l'usage `reply`, `dur`, `wave` | les deux membres | l'auteur ; chacun gère sa réaction |
+| `conversations/…/media/{id}` | `from`, `data` (base64), `at`, `mime` pour un vocal | les deux membres | l'auteur, 500 000 caractères pour une image, 900 000 pour un vocal |
 | `conversations/…/typing/{uid}` | `on`, `at` | les deux membres | soi |
+| `conversations/…/calls/{id}` | `from`, `kind`, `offer`, `answer`, `at`, effacé à la fin de l'appel | les deux membres | l'appelant, puis la réponse de l'autre |
+| `groups/{id}` | `name`, `members` (9 au plus), `admin`, `createdAt`, `last`, `readAt` | ses membres | ses membres, selon l'action |
+| `groups/…/messages`, `media`, `typing`, `push` | comme ci-dessus | ses membres | ses membres |
 
 Choix à connaître :
 
@@ -97,7 +116,11 @@ Choix à connaître :
 - **Amitié.** Elle existe des deux côtés ou d'aucun. Pour la créer, il faut fournir le code actuel de l'autre personne : les règles le vérifient.
 - **Blocage.** Il supprime l'amitié et empêche de la recréer. Comme écrire, réagir ou voir la présence exige d'être amis, tout est coupé d'un coup.
 - **Suppression.** Le texte et l'image sont vraiment effacés de la base ; il reste la mention « Message supprimé ».
-- **Images.** Elles sont rangées à part et chargées seulement quand elles approchent de l'écran.
+- **Chat éphémère.** Quand les deux ont lu puis quitté la conversation, messages, photos et vocaux sont effacés de la base, y compris ceux d'avant l'activation. Un message pas encore lu est gardé jusqu'à sa lecture. Sans serveur, c'est l'app du dernier parti qui efface ; si les deux apps sont fermées d'un coup, l'effacement a lieu à la prochaine ouverture de l'une d'elles. Une personne sans nouvelles depuis 2 min 30 est considérée comme partie. Chacun des deux peut activer ou couper ce mode.
+- **Réponses.** Seul l'identifiant du message cité est enregistré : si le message est supprimé, la citation l'est aussi.
+- **Groupes.** L'administrateur invite ses propres amis, retire des membres et renomme. S'il part, le plus ancien membre le remplace. Le dernier parti efface tout.
+- **Notifications.** Elles disent qui écrit, jamais ce qui est écrit. L'app de l'expéditeur les chiffre pour l'appareil du destinataire. L'adresse change dès qu'un ami est retiré ou bloqué.
+- **Images et vocaux.** Ils sont rangés à part et chargés seulement quand ils approchent de l'écran.
 
 ## Limites connues
 
@@ -118,13 +141,19 @@ Quand un quota est atteint, l'app le dit. Les compteurs repartent à zéro chaqu
 
 **Présence.** Si l'app est fermée brutalement ou perd le réseau, l'ami apparaît encore « En ligne » jusqu'à 2 min 30.
 
-**Notifications.** Pas de notification push quand l'app est fermée : il faudrait un serveur, donc le plan Blaze. Le badge de non-lus se met à jour quand l'app est ouverte.
+**Notifications.** App fermée, elles demandent le relais (étape 7). Au plus une toutes les 10 secondes par conversation. Si le destinataire semble encore en ligne, l'app de l'expéditeur attend 20 secondes et ne prévient que si le message n'est toujours pas lu.
+
+**Vocaux.** 2 minutes au plus. Un vocal d'une minute pèse environ 0,3 Mo ; certains navigateurs enregistrent plus lourd, et l'app s'arrête alors à la taille maximale.
+
+**Appels.** À deux seulement. Le son et l'image passent directement d'un appareil à l'autre. Sans serveur relais d'appel (payant), certains réseaux 4G, 5G ou d'entreprise ne peuvent pas se joindre : l'app le dit et conseille le Wi-Fi. L'autre doit avoir l'app ouverte pour que ça sonne ; avec le relais de notifications, il est prévenu et peut l'ouvrir pendant les 40 secondes de sonnerie. Sur iPhone, garde l'app à l'écran pendant l'appel.
+
+**Groupes.** 9 personnes au plus, sans appel ni chat éphémère. Les non-lus sont signalés par un point, sans compte.
 
 **Confidentialité.** Les échanges sont chiffrés pendant le transport, mais pas de bout en bout : le propriétaire du projet Firebase peut lire la base. Une personne connectée qui connaît déjà ton identifiant interne (un ancien ami, par exemple) peut encore voir ton nom, ta bio et ta photo.
 
 **Suppression de compte.** Elle n'est pas dans l'app : elle se fait dans la console Firebase.
 
-**Hors périmètre.** Pas de groupes, de vidéos, de messages vocaux ni d'appels.
+**Hors périmètre.** Pas d'envoi de vidéos ni d'appels de groupe.
 
 ## À tester avec deux comptes réels
 
@@ -138,3 +167,9 @@ Quand un quota est atteint, l'app le dit. Les compteurs repartent à zéro chaqu
 8. Changement de code : l'ancien doit être refusé.
 9. Retrait puis réajout, blocage puis déblocage, en regardant les deux écrans.
 10. Mode avion : écrire un message, puis rétablir le réseau.
+11. Vocal dans les deux sens : autoriser le micro, écouter, mettre en pause, supprimer.
+12. Répondre à un message : appui long ou glissement vers la droite, puis toucher la citation.
+13. Chat éphémère : l'activer, lire à deux, quitter à deux, vérifier que tout a disparu.
+14. Appel audio puis vidéo, d'abord en Wi-Fi, puis avec un téléphone en 4G ou 5G.
+15. Groupe à trois : messages, « Vu par… », retrait d'un membre, départ.
+16. Notifications : app sur l'écran d'accueil, case cochée, app fermée, message envoyé par l'autre.

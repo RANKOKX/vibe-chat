@@ -1,16 +1,16 @@
 // VibeChat : service worker.
-// Il ne sert qu'à ouvrir l'app sans réseau. En ligne, les fichiers viennent
+// Il ouvre l'app sans réseau et affiche les notifications. En ligne, les fichiers viennent
 // toujours du site (réseau d'abord) : une mise à jour publiée est visible au
 // prochain chargement, sans vider le cache. Firebase n'est jamais intercepté.
 //
 // À chaque publication, augmente VERSION : l'ancien cache est supprimé.
 
-const VERSION = '1.0.2';
+const VERSION = '1.1.0';
 const CACHE = `vibechat-${VERSION}`;
 const SDK = 'https://www.gstatic.com/firebasejs/13.5.1/';
 
 const SHELL = [
-  './', './index.html', './style.css', './app.js', './firebase.js',
+  './', './index.html', './style.css', './app.js', './calls.js', './push.js', './firebase.js',
   './manifest.webmanifest', './icon.svg', './icon-192.png', './icon-512.png',
   './apple-touch-icon.png',
 ];
@@ -41,6 +41,41 @@ self.addEventListener('fetch', (event) => {
   if (request.url.startsWith(SDK)) event.respondWith(cacheFirst(request));
   else if (request.url.startsWith(self.registration.scope)) event.respondWith(networkFirst(event));
   // Tout le reste (Auth, Firestore, photos Google) passe sans intervention.
+});
+
+// ── Notifications ──
+
+const validCid = (cid) => (typeof cid === 'string' && /^[A-Za-z0-9_-]{1,300}$/.test(cid) ? cid : '');
+
+self.addEventListener('push', (event) => {
+  let d = {};
+  try { d = event.data.json() || {}; } catch { /* contenu illisible : message générique */ }
+  const cid = validCid(d.c);
+  event.waitUntil((async () => {
+    // Toujours affichée : iPhone retire l'autorisation à une app qui reste muette.
+    await self.registration.showNotification(String(d.t || 'VibeChat').slice(0, 80), {
+      body: String(d.b || 'Nouveau message').slice(0, 160),
+      tag: cid || 'vibechat', // une seule notification par conversation
+      renotify: true,
+      icon: './icon-192.png',
+      badge: './icon-192.png',
+      data: { cid },
+    });
+    const waiting = await self.registration.getNotifications();
+    if (navigator.setAppBadge) await navigator.setAppBadge(waiting.length).catch(() => {});
+  })());
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const cid = validCid(event.notification.data?.cid);
+  event.waitUntil((async () => {
+    const pages = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    const page = pages.find((p) => p.visibilityState === 'visible') || pages[0];
+    if (!page) return self.clients.openWindow(new URL(cid ? `./#c/${cid}` : './', self.registration.scope).href);
+    page.postMessage({ open: cid });
+    return page.focus();
+  })());
 });
 
 /** Le SDK est figé à une version : son contenu ne change jamais. */
