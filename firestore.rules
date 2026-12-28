@@ -34,6 +34,17 @@ service cloud.firestore {
       return existsAfter(/databases/$(database)/documents/users/$(a)/friends/$(b));
     }
 
+    function validPush(d) {
+      return d.keys().hasOnly(['uid', 'endpoint', 'p256dh', 'auth', 'pub', 'key', 'at'])
+        && d.uid == me()
+        && d.endpoint is string && d.endpoint.size() <= 1000 && d.endpoint.matches('https://.+')
+        && d.p256dh is string && d.p256dh.size() <= 100
+        && d.auth is string && d.auth.size() <= 40
+        && d.pub is string && d.pub.size() <= 100
+        && d.key is string && d.key.size() <= 60
+        && d.at == request.time;
+    }
+
     function hasBlocked(a, b) {
       return exists(/databases/$(database)/documents/users/$(a)/blocks/$(b));
     }
@@ -45,6 +56,119 @@ service cloud.firestore {
 
     function otherMember(members) {
       return members[0] == request.auth.uid ? members[1] : members[0];
+    }
+
+    // ───────────── Messages : forme commune aux conversations et aux groupes ─────────────
+    // « reply », « dur » et « wave » sont facultatifs : les messages écrits par
+    // une version plus ancienne de l'app restent valides.
+
+    function validMessage(d) {
+      return d.keys().hasOnly(['from', 'kind', 'text', 'w', 'h', 'likes', 'deleted', 'at', 'reply', 'dur', 'wave'])
+        && d.keys().hasAll(['from', 'kind', 'text', 'w', 'h', 'likes', 'deleted', 'at'])
+        && d.from == me()
+        && d.at == request.time
+        && d.deleted == false
+        && d.likes is map && d.likes.size() == 0
+        && d.text is string
+        && d.w is int && d.h is int
+        && d.get('reply', '') is string && d.get('reply', '').matches('[A-Za-z0-9]{0,40}')
+        && d.get('dur', 0) is int && d.get('wave', '') is string
+        && (validText(d) || validImage(d) || validAudio(d) || validCall(d));
+    }
+
+    function validText(d) {
+      return d.kind == 'text'
+        && d.text.size() > 0 && d.text.size() <= 2000
+        && d.w == 0 && d.h == 0
+        && d.get('dur', 0) == 0 && d.get('wave', '') == '';
+    }
+
+    function validImage(d) {
+      return d.kind == 'image'
+        && d.text == ''
+        && d.w > 0 && d.w <= 4000 && d.h > 0 && d.h <= 4000
+        && d.get('dur', 0) == 0 && d.get('wave', '') == '';
+    }
+
+    // Vocal : durée en millisecondes, et une petite forme d'onde en chiffres.
+    function validAudio(d) {
+      return d.kind == 'audio'
+        && d.text == ''
+        && d.w == 0 && d.h == 0
+        && d.dur > 0 && d.dur <= 180000
+        && d.wave.matches('[0-9]{0,60}');
+    }
+
+    // Trace d'un appel : durée 0 si personne n'a répondu.
+    function validCall(d) {
+      return d.kind == 'call'
+        && d.text in ['audio', 'video']
+        && d.w == 0 && d.h == 0
+        && d.dur >= 0 && d.dur <= 86400000
+        && d.get('wave', '') == '';
+    }
+
+    function hasMedia(d) {
+      return d.kind in ['image', 'audio'];
+    }
+
+    // Image (sans « mime ») ou vocal (avec « mime »).
+    function validMedia(d) {
+      return d.keys().hasOnly(['from', 'data', 'at', 'mime'])
+        && d.keys().hasAll(['from', 'data', 'at'])
+        && d.from == me()
+        && d.at == request.time
+        && d.data is string && d.data.size() > 0
+        && ('mime' in d
+              ? d.mime in ['audio/mp4', 'audio/webm', 'audio/ogg'] && d.data.size() <= 900000
+              : d.data.size() <= 500000);
+    }
+
+    // ❤️ : je ne peux ajouter ou retirer que ma propre réaction.
+    function likesMine() {
+      let before = resource.data;
+      let after = request.resource.data;
+      return before.deleted == false
+        && after.diff(before).affectedKeys().hasOnly(['likes'])
+        && after.likes.diff(before.likes).affectedKeys().hasOnly([me()])
+        && (!(me() in after.likes) || after.likes[me()] == true);
+    }
+
+    // Suppression : seulement mes messages, et le contenu est vidé.
+    function erasesMine() {
+      let before = resource.data;
+      let after = request.resource.data;
+      return before.from == me()
+        && before.deleted == false
+        && after.diff(before).affectedKeys().hasOnly(['deleted', 'text', 'likes', 'w', 'h', 'reply', 'dur', 'wave'])
+        && after.deleted == true
+        && after.text == ''
+        && after.likes.size() == 0
+        && after.w == 0 && after.h == 0
+        && after.get('dur', 0) == 0 && after.get('wave', '') == '';
+    }
+
+    // Aperçu du dernier message, écrit en même temps que lui.
+    function validLast(last) {
+      return last.keys().hasOnly(['id', 'from', 'kind', 'text', 'at'])
+        && last.keys().hasAll(['id', 'from', 'kind', 'text', 'at'])
+        && last.id is string
+        && last.id.matches('[A-Za-z0-9]{1,40}')
+        && last.from == me()
+        && last.at == request.time
+        && last.text is string
+        && last.text.size() <= 120;
+    }
+
+    // Mon dernier message est supprimé : l'aperçu est vidé aussi.
+    function clearsLast() {
+      let before = resource.data;
+      let after = request.resource.data;
+      return after.diff(before).affectedKeys().hasOnly(['last'])
+        && before.last.from == me()
+        && after.last.diff(before.last).affectedKeys().hasOnly(['kind', 'text'])
+        && after.last.kind == 'deleted'
+        && after.last.text == '';
     }
 
     // ───────────── Profils publics ─────────────
@@ -142,6 +266,16 @@ service cloud.firestore {
 
         allow delete: if isMe(uid);
       }
+
+      // Adresses de notification de mes appareils : mes amis seuls les lisent,
+      // pour pouvoir me prévenir d'un message.
+      match /push/{dev} {
+        allow read: if signedIn() && (me() == uid || areFriends(uid, me()));
+        allow create, update: if isMe(uid)
+          && dev.matches('[a-f0-9]{16}')
+          && validPush(request.resource.data);
+        allow delete: if isMe(uid);
+      }
     }
 
     // ───────────── Photos de profil personnalisées ─────────────
@@ -226,77 +360,91 @@ service cloud.firestore {
         return after.diff(before).affectedKeys().hasOnly(['last', 'unread'])
           && after.unread.diff(before.unread).affectedKeys().hasOnly([other])
           && after.unread[other] == before.unread[other] + 1
-          && after.last.keys().hasOnly(['id', 'from', 'kind', 'text', 'at'])
-          && after.last.keys().hasAll(['id', 'from', 'kind', 'text', 'at'])
-          && after.last.id is string
-          && after.last.id.matches('[A-Za-z0-9]{1,40}')
-          && after.last.from == me()
-          && after.last.at == request.time
-          && after.last.text is string
-          && after.last.text.size() <= 120
+          && validLast(after.last)
           && sentNow(after.last);
       }
 
       // Le message n'existait pas avant ce lot, il existe après.
       function sentNow(last) {
         let m = getAfter(/databases/$(database)/documents/conversations/$(cid)/messages/$(last.id)).data;
-        return !exists(/databases/$(database)/documents/conversations/$(cid)/messages/$(last.id))
-          && m.from == last.from && m.kind == last.kind;
+        return !exists(/databases/$(database)/documents/conversations/$(cid)/messages/$(last.id)) && m.from == last.from && m.kind == last.kind;
       }
 
       // Lecture : je remets mon compteur à zéro et je date ma lecture.
       function isRead() {
         let before = resource.data;
         let after = request.resource.data;
-        return after.diff(before).affectedKeys().hasOnly(['unread', 'readAt'])
+        return after.diff(before).affectedKeys().hasOnly(['unread', 'readAt', 'inside'])
           && after.unread.diff(before.unread).affectedKeys().hasOnly([me()])
           && after.unread[me()] == 0
           && after.readAt.diff(before.readAt).affectedKeys().hasOnly([me()])
-          && after.readAt[me()] == request.time;
+          && after.readAt[me()] == request.time
+          && insideIsMine();
       }
 
-      // Suppression de mon dernier message : l'aperçu est vidé aussi.
-      function isErase() {
+      // Chat éphémère : j'entre dans la conversation (date) ou j'en sors (absent).
+      function insideIsMine() {
+        let before = resource.data.get('inside', {});
+        let after = request.resource.data.get('inside', {});
+        return after == before
+          || (after.diff(before).affectedKeys().hasOnly([me()])
+              && (!(me() in after) || after[me()] == request.time));
+      }
+
+      function isInside() {
+        return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['inside'])
+          && insideIsMine();
+      }
+
+      // Chat éphémère activé ou coupé, par l'un ou l'autre tant qu'on est amis.
+      function isEphemeral() {
+        let after = request.resource.data;
+        return after.diff(resource.data).affectedKeys().hasOnly(['eph'])
+          && after.eph.keys().hasOnly(['on', 'by', 'at'])
+          && after.eph.on is bool
+          && after.eph.by == me()
+          && after.eph.at == request.time
+          && areFriends(me(), otherMember(after.members));
+      }
+
+      // On ne peut tout effacer que si le mode est actif, que tout a été lu des
+      // deux côtés et que l'autre n'est pas en train de regarder.
+      function wipeable(c) {
+        let other = otherMember(c.members);
+        return 'eph' in c && c.eph.on == true
+          && c.unread[c.members[0]] == 0 && c.unread[c.members[1]] == 0
+          && (!('inside' in c)
+              || !(other in c.inside)
+              || c.inside[other] < request.time - duration.value(150, 's'));
+      }
+
+      function isWiped() {
+        let after = request.resource.data;
+        return after.diff(resource.data).affectedKeys().hasOnly(['last'])
+          && after.last == null
+          && wipeable(resource.data);
+      }
+
+      // Appel : je fais sonner, puis l'un ou l'autre décroche ou raccroche.
+      function isCall() {
         let before = resource.data;
         let after = request.resource.data;
-        return after.diff(before).affectedKeys().hasOnly(['last'])
-          && before.last.from == me()
-          && after.last.diff(before.last).affectedKeys().hasOnly(['kind', 'text'])
-          && after.last.kind == 'deleted'
-          && after.last.text == ''
-          && getAfter(/databases/$(database)/documents/conversations/$(cid)/messages/$(before.last.id)).data.deleted == true;
+        return after.diff(before).affectedKeys().hasOnly(['call'])
+          && after.call.keys().hasOnly(['id', 'from', 'kind', 'state', 'at'])
+          && after.call.id is string && after.call.id.matches('[A-Za-z0-9]{1,40}')
+          && after.call.kind in ['audio', 'video']
+          && ((after.call.from == me() && after.call.state == 'ringing' && after.call.at == request.time
+               && areFriends(me(), otherMember(before.members)))
+              || (after.call.diff(before.call).affectedKeys().hasOnly(['state'])
+                  && after.call.state in ['active', 'ended']));
       }
 
-      allow update: if isMember(cid) && (isRead() || isSend() || isErase());
+      allow update: if isMember(cid)
+        && (isRead() || isSend() || isInside() || isEphemeral() || isWiped() || isCall()
+            || (clearsLast() && getAfter(/databases/$(database)/documents/conversations/$(cid)/messages/$(resource.data.last.id)).data.deleted == true));
 
       // ── Messages ──
       match /messages/{mid} {
-        allow read: if isMember(cid);
-
-        function validMessage(d) {
-          return d.keys().hasOnly(['from', 'kind', 'text', 'w', 'h', 'likes', 'deleted', 'at'])
-            && d.keys().hasAll(['from', 'kind', 'text', 'w', 'h', 'likes', 'deleted', 'at'])
-            && d.from == me()
-            && d.at == request.time
-            && d.deleted == false
-            && d.likes is map && d.likes.size() == 0
-            && d.text is string
-            && d.w is int && d.h is int;
-        }
-
-        function validText(d) {
-          return d.kind == 'text'
-            && d.text.size() > 0 && d.text.size() <= 2000
-            && d.w == 0 && d.h == 0;
-        }
-
-        function validImage(d) {
-          return d.kind == 'image'
-            && d.text == ''
-            && d.w > 0 && d.w <= 4000 && d.h > 0 && d.h <= 4000
-            && existsAfter(/databases/$(database)/documents/conversations/$(cid)/media/$(mid));
-        }
-
         // Le message doit devenir le dernier de la conversation, et l'autre
         // membre doit être mon ami au moment de l'envoi.
         function isLastAfter() {
@@ -304,62 +452,61 @@ service cloud.firestore {
           return conv.last.id == mid && areFriends(me(), otherMember(conv.members));
         }
 
+        allow read: if isMember(cid);
+
         allow create: if isMember(cid)
           && validMessage(request.resource.data)
-          && (validText(request.resource.data) || validImage(request.resource.data))
+          && (!hasMedia(request.resource.data)
+              || existsAfter(/databases/$(database)/documents/conversations/$(cid)/media/$(mid)))
           && isLastAfter();
 
-        // ❤️ : je ne peux ajouter ou retirer que ma propre réaction.
-        function isLike() {
-          let before = resource.data;
-          let after = request.resource.data;
-          let ids = cid.split('_');
-          return before.deleted == false
-            && after.diff(before).affectedKeys().hasOnly(['likes'])
-            && after.likes.diff(before.likes).affectedKeys().hasOnly([me()])
-            && (!(me() in after.likes) || after.likes[me()] == true)
-            && areFriends(me(), otherMember(ids));
-        }
+        allow update: if isMember(cid)
+          && (erasesMine() || (likesMine() && areFriends(me(), otherMember(cid.split('_')))));
 
-        // Suppression : seulement mes messages, et le contenu est vidé.
-        function isDelete() {
-          let before = resource.data;
-          let after = request.resource.data;
-          return before.from == me()
-            && before.deleted == false
-            && after.diff(before).affectedKeys().hasOnly(['deleted', 'text', 'likes', 'w', 'h'])
-            && after.deleted == true
-            && after.text == ''
-            && after.likes.size() == 0
-            && after.w == 0 && after.h == 0;
-        }
-
-        allow update: if isMember(cid) && (isLike() || isDelete());
+        // Effacement complet : chat éphémère uniquement.
+        allow delete: if isMember(cid) && wipeable(get(/databases/$(database)/documents/conversations/$(cid)).data);
       }
 
-      // ── Contenu des images, chargé seulement à l'affichage ──
+      // ── Images et vocaux, chargés seulement à l'affichage ──
       match /media/{mid} {
         function mediaIsNew() {
           let m = getAfter(/databases/$(database)/documents/conversations/$(cid)/messages/$(mid)).data;
           return !exists(/databases/$(database)/documents/conversations/$(cid)/messages/$(mid))
-            && m.from == me() && m.kind == 'image';
+            && m.from == me()
+            && m.kind == ('mime' in request.resource.data ? 'audio' : 'image');
         }
 
         allow get: if isMember(cid);
 
-        allow create: if isMember(cid)
-          && request.resource.data.keys().hasOnly(['from', 'data', 'at'])
-          && request.resource.data.keys().hasAll(['from', 'data', 'at'])
-          && request.resource.data.from == me()
-          && request.resource.data.at == request.time
-          && request.resource.data.data is string
-          && request.resource.data.data.size() > 0
-          && request.resource.data.data.size() <= 500000
-          && mediaIsNew();
+        allow create: if isMember(cid) && validMedia(request.resource.data) && mediaIsNew();
 
         allow delete: if isMember(cid)
-          && resource.data.from == me()
-          && getAfter(/databases/$(database)/documents/conversations/$(cid)/messages/$(mid)).data.deleted == true;
+          && (wipeable(get(/databases/$(database)/documents/conversations/$(cid)).data)
+              || (resource.data.from == me() && getAfter(/databases/$(database)/documents/conversations/$(cid)/messages/$(mid)).data.deleted == true));
+      }
+
+      // ── Mise en relation d'un appel (l'audio et la vidéo passent en direct) ──
+      match /calls/{callId} {
+        allow get: if isMember(cid);
+
+        allow create: if isMember(cid)
+          && request.resource.data.keys().hasOnly(['from', 'kind', 'offer', 'answer', 'at'])
+          && request.resource.data.from == me()
+          && request.resource.data.kind in ['audio', 'video']
+          && request.resource.data.offer is string
+          && request.resource.data.offer.size() > 0 && request.resource.data.offer.size() <= 60000
+          && request.resource.data.answer == ''
+          && request.resource.data.at == request.time
+          && areFriends(me(), otherMember(cid.split('_')));
+
+        allow update: if isMember(cid)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['answer'])
+          && resource.data.from != me()
+          && resource.data.answer == ''
+          && request.resource.data.answer is string
+          && request.resource.data.answer.size() <= 60000;
+
+        allow delete: if isMember(cid);
       }
 
       // ── « En train d'écrire… » ──
@@ -372,6 +519,158 @@ service cloud.firestore {
           && request.resource.data.on is bool
           && request.resource.data.at == request.time
           && areFriends(me(), otherMember(cid.split('_')));
+      }
+    }
+
+    // ───────────── Groupes (9 personnes au plus) ─────────────
+
+    match /groups/{gid} {
+      function group() {
+        return get(/databases/$(database)/documents/groups/$(gid)).data;
+      }
+
+      // Le créateur ne peut inviter que ses amis.
+      function invited(m, i) {
+        return m.size() <= i || m[i] == me() || areFriends(me(), m[i]);
+      }
+
+      function validName(d) {
+        return d.name is string && d.name.size() >= 1 && d.name.size() <= 40;
+      }
+
+      allow get, list: if signedIn() && me() in resource.data.members;
+
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['name', 'members', 'admin', 'createdAt', 'last', 'readAt'])
+        && request.resource.data.keys().hasAll(['name', 'members', 'admin', 'createdAt', 'last', 'readAt'])
+        && validName(request.resource.data)
+        && request.resource.data.admin == me()
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.last == null
+        && request.resource.data.readAt.keys().hasOnly([me()])
+        && request.resource.data.members is list
+        && request.resource.data.members.size() >= 2 && request.resource.data.members.size() <= 9
+        && request.resource.data.members.toSet().size() == request.resource.data.members.size()
+        && me() in request.resource.data.members
+        && invited(request.resource.data.members, 0) && invited(request.resource.data.members, 1)
+        && invited(request.resource.data.members, 2) && invited(request.resource.data.members, 3)
+        && invited(request.resource.data.members, 4) && invited(request.resource.data.members, 5)
+        && invited(request.resource.data.members, 6) && invited(request.resource.data.members, 7)
+        && invited(request.resource.data.members, 8);
+
+      function groupSend() {
+        let after = request.resource.data;
+        return after.diff(resource.data).affectedKeys().hasOnly(['last'])
+          && validLast(after.last)
+          && !exists(/databases/$(database)/documents/groups/$(gid)/messages/$(after.last.id))
+          && getAfter(/databases/$(database)/documents/groups/$(gid)/messages/$(after.last.id)).data.from == me()
+          && getAfter(/databases/$(database)/documents/groups/$(gid)/messages/$(after.last.id)).data.kind == after.last.kind;
+      }
+
+      function groupRead() {
+        let after = request.resource.data;
+        return after.diff(resource.data).affectedKeys().hasOnly(['readAt'])
+          && after.readAt.diff(resource.data.readAt).affectedKeys().hasOnly([me()])
+          && after.readAt[me()] == request.time;
+      }
+
+      function groupRename() {
+        return resource.data.admin == me()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name'])
+          && validName(request.resource.data);
+      }
+
+      // Ajout d'un ami à la fois, par l'administrateur, en fin de liste.
+      function groupAdd() {
+        let before = resource.data.members;
+        let after = request.resource.data.members;
+        return resource.data.admin == me()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['members'])
+          && after.size() == before.size() + 1 && after.size() <= 9
+          && !(after[after.size() - 1] in before)
+          && after.removeAll([after[after.size() - 1]]) == before
+          && areFriends(me(), after[after.size() - 1]);
+      }
+
+      // Départ : moi-même, ou quelqu'un que l'administrateur retire. Si
+      // l'administrateur part, le premier membre restant prend sa place.
+      function groupLeave() {
+        let before = resource.data.members;
+        let after = request.resource.data.members;
+        let gone = before.removeAll(after);
+        return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['members', 'admin'])
+          && gone.size() == 1
+          && after.size() >= 1
+          && before.removeAll(gone) == after
+          && (gone[0] == me() || resource.data.admin == me())
+          && request.resource.data.admin
+               == (gone[0] == resource.data.admin ? after[0] : resource.data.admin);
+      }
+
+      allow update: if signedIn()
+        && me() in resource.data.members
+        && (groupRead() || groupSend() || groupRename() || groupAdd() || groupLeave()
+            || (clearsLast() && getAfter(/databases/$(database)/documents/groups/$(gid)/messages/$(resource.data.last.id)).data.deleted == true));
+
+      // Le dernier membre peut supprimer le groupe et son contenu.
+      allow delete: if signedIn() && resource.data.members == [me()];
+
+      match /messages/{mid} {
+        function groupLastAfter() {
+          let g = getAfter(/databases/$(database)/documents/groups/$(gid)).data;
+          return g.last.id == mid && me() in g.members;
+        }
+
+        allow read: if signedIn() && me() in group().members;
+
+        allow create: if signedIn()
+          && validMessage(request.resource.data)
+          && request.resource.data.kind != 'call'
+          && (!hasMedia(request.resource.data)
+              || existsAfter(/databases/$(database)/documents/groups/$(gid)/media/$(mid)))
+          && groupLastAfter();
+
+        allow update: if signedIn() && me() in group().members && (erasesMine() || likesMine());
+
+        allow delete: if signedIn() && group().members == [me()];
+      }
+
+      match /media/{mid} {
+        allow get: if signedIn() && me() in group().members;
+
+        allow create: if signedIn()
+          && me() in group().members
+          && validMedia(request.resource.data)
+          && !exists(/databases/$(database)/documents/groups/$(gid)/messages/$(mid))
+          && getAfter(/databases/$(database)/documents/groups/$(gid)/messages/$(mid)).data.from == me()
+          && getAfter(/databases/$(database)/documents/groups/$(gid)/messages/$(mid)).data.kind == ('mime' in request.resource.data ? 'audio' : 'image');
+
+        allow delete: if signedIn()
+          && (group().members == [me()]
+              || (resource.data.from == me() && getAfter(/databases/$(database)/documents/groups/$(gid)/messages/$(mid)).data.deleted == true));
+      }
+
+      match /typing/{uid} {
+        allow read: if signedIn() && me() in group().members;
+
+        allow create, update: if isMe(uid)
+          && me() in group().members
+          && request.resource.data.keys().hasOnly(['on', 'at'])
+          && request.resource.data.on is bool
+          && request.resource.data.at == request.time;
+
+        // En partant, chacun efface sa trace ; la dernière personne efface tout.
+        allow delete: if isMe(uid) || (signedIn() && group().members == [me()]);
+      }
+
+      // Adresses de notification des membres, nommées « {uid}_{appareil} ».
+      match /push/{id} {
+        allow read: if signedIn() && me() in group().members;
+        allow create, update: if signedIn()
+          && me() in group().members
+          && id.matches('[A-Za-z0-9]+_[a-f0-9]{16}') && id.split('_')[0] == me()
+          && validPush(request.resource.data);
+        allow delete: if isMe(id.split('_')[0]) || (signedIn() && group().members == [me()]);
       }
     }
   }

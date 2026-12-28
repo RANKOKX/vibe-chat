@@ -163,6 +163,14 @@
               </div>
             </div>
 
+            <label id="notif" class="switch" for="f-notif" hidden>
+              <span>
+                <strong>Notifications</strong>
+                <span id="notif-text" class="fine"></span>
+              </span>
+              <input id="f-notif" type="checkbox" role="switch">
+            </label>
+
             <h3>Mes contacts</h3>
             <div id="me-contacts" class="list"></div>
 
@@ -199,8 +207,11 @@
               <span id="chat-status" class="chat-status" aria-live="polite"></span>
             </span>
           </button>
-          <button id="chat-info" class="icon-btn" type="button" aria-label="Options du contact"></button>
+          <button id="btn-call" class="icon-btn" type="button" aria-label="Appel audio" hidden></button>
+          <button id="btn-video" class="icon-btn" type="button" aria-label="Appel vidéo" hidden></button>
+          <button id="chat-info" class="icon-btn" type="button" aria-label="Paramètres de la conversation"></button>
         </header>
+        <p id="eph-bar" class="eph-bar" hidden>Chat éphémère : tout s'efface quand vous êtes partis tous les deux.</p>
 
         <div class="msgs-wrap">
           <div id="msgs" class="msgs" tabindex="0" aria-label="Messages"></div>
@@ -212,13 +223,29 @@
           <button id="chat-closed-btn" class="btn" type="button"></button>
         </div>
 
+        <div id="reply-bar" class="reply-bar" hidden>
+          <div>
+            <b id="reply-name"></b>
+            <span id="reply-text"></span>
+          </div>
+          <button id="reply-close" class="icon-btn" type="button" aria-label="Annuler la réponse"></button>
+        </div>
+
+        <div id="recorder" class="recorder" role="group" aria-label="Enregistrement d'un vocal" hidden>
+          <button id="rec-cancel" class="icon-btn" type="button" aria-label="Supprimer le vocal"></button>
+          <span id="rec-time" class="rec-time" role="timer">0:00</span>
+          <span id="rec-levels" class="rec-levels" aria-hidden="true"></span>
+          <button id="rec-send" class="send" type="button" aria-label="Envoyer le vocal"></button>
+        </div>
+
         <form id="composer" class="composer" autocomplete="off">
           <button id="btn-image" class="icon-btn round" type="button" aria-label="Envoyer une image"></button>
           <div class="field">
             <textarea id="input" rows="1" maxlength="2000" placeholder="Écris un message…" aria-label="Écrire un message" enterkeyhint="send"></textarea>
             <span id="counter" class="counter" hidden></span>
           </div>
-          <button id="btn-send" class="send" type="submit" aria-label="Envoyer" disabled></button>
+          <button id="btn-mic" class="icon-btn round" type="button" aria-label="Enregistrer un vocal"></button>
+          <button id="btn-send" class="send" type="submit" aria-label="Envoyer" disabled hidden></button>
         </form>
       </div>
     </section>
