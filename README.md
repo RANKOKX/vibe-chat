@@ -30,6 +30,19 @@ Le site est prévu pour `https://rankokx.github.io/vibe-chat/`. Il demande iOS 1
 2. Onglet **Méthode de connexion** : choisis **Google**, active-le, indique une adresse d'assistance et enregistre.
 3. Onglet **Paramètres**, **Domaines autorisés** : ajoute `rankokx.github.io` (sans `https://` ni `/vibe-chat`).
 
+### 2 bis. Autoriser le retour de Google sur iPhone (obligatoire)
+
+Sur iPhone et iPad, Google revient directement sur VibeChat dans le même onglet. Google n'accepte ce retour que si l'adresse est déclarée :
+
+1. Ouvre [Google Cloud, Identifiants](https://console.cloud.google.com/apis/credentials?project=vibechat-f235e) avec le compte propriétaire du projet Firebase.
+2. Dans **ID clients OAuth 2.0**, ouvre **Web client (auto created by Google Service)**.
+3. Dans **URI de redirection autorisés**, clique sur **Ajouter un URI** et colle exactement `https://rankokx.github.io/vibe-chat/` (avec la barre oblique finale). Ne supprime pas l'adresse `firebaseapp.com` déjà présente.
+4. **Enregistre**. Google peut mettre de quelques minutes à quelques heures à l'appliquer.
+
+Sans cette étape, l'iPhone affiche une page Google « Erreur 400 : redirect_uri_mismatch ».
+
+L'identifiant de ce client est dans `googleClientId` (`firebase.js`). Il est public, et à changer seulement si tu changes de projet Firebase.
+
 ### 3. Créer la base Firestore
 
 1. Ouvre **Firestore Database**, puis **Créer une base de données**.
@@ -88,7 +101,12 @@ Choix à connaître :
 
 ## Limites connues
 
-**Connexion Google par redirection.** L'app ouvre d'abord la fenêtre Google. Si le navigateur la bloque, elle tente une redirection. Or Safari 16.1 et plus, Chrome 115 et plus et Firefox 109 et plus empêchent cette redirection d'aboutir quand le site n'est pas hébergé par Firebase, ce qui est le cas de GitHub Pages. L'app l'explique alors et demande d'autoriser les pop-up. Détails et contournements : [documentation Firebase](https://firebase.google.com/docs/auth/web/redirect-best-practices).
+**Connexion Google.** La méthode standard de Firebase passe par une page de `firebaseapp.com`. Safari sur iPhone sépare ce site de VibeChat, et la page peut rester blanche. L'app utilise donc deux voies :
+
+- **iPhone et iPad :** retour direct de Google sur VibeChat (étape 2 bis). La fenêtre Google reste proposée en secours si cette voie échoue.
+- **Ordinateur et Android :** fenêtre Google. Si le navigateur la bloque, l'app tente une redirection, que les navigateurs récents empêchent souvent d'aboutir hors de l'hébergement Firebase ; elle l'explique alors et demande d'autoriser les pop-up.
+
+Détails : [documentation Firebase](https://firebase.google.com/docs/auth/web/redirect-best-practices).
 
 **Quotas gratuits par jour** : 50 000 lectures, 20 000 écritures, 20 000 suppressions ; 1 Gio stocké et 10 Gio de trafic par mois.
 

@@ -42,6 +42,7 @@
     <p id="login-error" class="notice error" role="alert" hidden></p>
     <p id="login-hint" class="notice" role="status" hidden></p>
     <button id="login-reload" class="btn wide" type="button" hidden onclick="location.reload()">Recharger la page</button>
+    <button id="login-window" class="btn wide" type="button" hidden>Essayer avec une fenêtre Google</button>
     <button id="btn-login" class="btn primary wide" type="button">
       <img src="https://www.gstatic.com/firebasejs/ui/2.0.0/images/auth/google.svg" alt="" width="20" height="20" class="g-mark" onerror="this.remove()">
       <span>Continuer avec Google</span>
@@ -57,6 +58,20 @@
     var get = function (id) { return document.getElementById(id); };
     var known = false;
     try { known = localStorage.getItem('vibechat-session') === '1'; } catch (e) { /* stockage bloqué */ }
+
+    // Retour direct de Google (iPhone) : #state=…&id_token=… On garde la réponse
+    // en mémoire et on l'efface aussitôt de l'adresse.
+    var hash = location.hash.slice(1);
+    if (/(^|&)state=/.test(hash) && /(^|&)(id_token|error)=/.test(hash)) {
+      window.vibeReturn = {};
+      hash.split('&').forEach(function (part) {
+        var at = part.indexOf('=');
+        window.vibeReturn[part.slice(0, at)] = decodeURIComponent(part.slice(at + 1).replace(/\+/g, ' '));
+      });
+      history.replaceState(null, '', location.pathname);
+      get('splash-text').textContent = 'Connexion…';
+      known = true;
+    }
     if (known) { get('splash').hidden = false; get('login').hidden = true; }
 
     // app.js met window.vibeReady à vrai dès qu'il prend la main.

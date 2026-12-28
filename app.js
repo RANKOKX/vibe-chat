@@ -3,8 +3,8 @@
 // toujours inséré avec textContent, jamais avec innerHTML.
 
 import {
-  auth, google, db, isConfigured,
-  GoogleAuthProvider, signInWithPopup, signInWithRedirect, getRedirectResult,
+  auth, db, isConfigured, googleClientId, googleWindow,
+  GoogleAuthProvider, signInWithCredential, signInWithPopup, signInWithRedirect, getRedirectResult,
   onAuthStateChanged, signOut, updateCurrentUser,
   collection, doc, getDoc, getDocFromCache, getDocFromServer, setDoc, updateDoc,
   onSnapshot, query, where, orderBy, limit, startAfter, writeBatch, runTransaction,
@@ -12,7 +12,7 @@ import {
   waitForPendingWrites,
 } from './firebase.js';
 
-const VERSION = '1.0.1';
+const VERSION = '1.0.2';
 
 const MAX = {
   name: 40,
@@ -190,6 +190,9 @@ function explain(e) {
     case 'auth/operation-not-allowed':
     case 'auth/configuration-not-found':
       return 'La connexion Google n\'est pas activée dans la console Firebase (Authentication, Méthode de connexion).';
+    case 'auth/invalid-credential':
+    case 'auth/missing-or-invalid-nonce':
+      return 'Google a répondu, mais Firebase n\'a pas accepté la connexion. Réessaie.';
     case 'auth/user-disabled':
       return 'Ce compte a été désactivé.';
     case 'auth/web-storage-unsupported':
@@ -411,12 +414,134 @@ function rememberSession(open) {
   } catch { /* stockage bloqué */ }
 }
 
-// Sur iPhone, la fenêtre Google ne peut s'ouvrir que si son cadre est déjà chargé
+// ── Connexion directe (iPhone et iPad) ──
+// La fenêtre de Firebase revient par une page de firebaseapp.com. Safari sur iPhone
+// la coupe de l'app : elle reste blanche. Ici, Google revient directement sur
+// VibeChat, dans le même onglet. L'adresse de l'app doit être déclarée une fois
+// dans Google Cloud (voir le README).
+
+const isIos = /iPhone|iPad|iPod/.test(navigator.userAgent)
+  || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const ATTEMPT = 'vibechat-google';
+const randomId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+
+/** Lit puis efface la tentative en cours (une seule utilisation, 30 min au plus). */
+function takeAttempt() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(ATTEMPT) || 'null');
+    localStorage.removeItem(ATTEMPT);
+    return saved && Date.now() - saved.at < 30 * 60_000 ? saved : null;
+  } catch { return null; }
+}
+
+function loginDirect() {
+  loginError('');
+  if (!navigator.onLine) {
+    loginError('Tu es hors connexion. Réessaie quand le réseau est revenu.');
+    return;
+  }
+  const attempt = {
+    state: randomId(),
+    nonce: randomId(),
+    at: Date.now(),
+    after: location.hash.startsWith('#ajout/') ? location.hash : '',
+  };
+  try {
+    localStorage.setItem(ATTEMPT, JSON.stringify(attempt));
+  } catch {
+    loginError('Le stockage est bloqué par ton navigateur. Quitte la navigation privée ou autorise les cookies, puis réessaie.');
+    return;
+  }
+  const url = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+  url.search = new URLSearchParams({
+    client_id: googleClientId,
+    redirect_uri: new URL('./', location.href).href.split('#')[0],
+    response_type: 'id_token token',
+    scope: 'openid email profile',
+    state: attempt.state,
+    nonce: attempt.nonce,
+    prompt: 'select_account',
+    hl: 'fr',
+  });
+  loginHint('Ouverture de Google…');
+  location.assign(url.href);
+}
+
+/** Google a répondu : on vérifie que c'est bien notre demande, puis on ouvre la session. */
+let finishing = false;
+
+async function finishDirect(back) {
+  finishing = true;
+  showSplash('Connexion…');
+  try {
+    const saved = takeAttempt();
+    if (back.error === 'access_denied') throw new UserError('La connexion a été annulée. Réessaie quand tu veux.');
+    if (back.error) throw new UserError(`Google a refusé la connexion (${back.error}). Réessaie.`);
+    if (!saved || saved.state !== back.state || nonceOf(back.id_token) !== saved.nonce) {
+      throw new UserError('Cette connexion a expiré. Appuie de nouveau sur « Continuer avec Google ».');
+    }
+    if (saved.after) history.replaceState(null, '', saved.after);
+    await within(20_000, signInWithGoogleTokens(back));
+    // La suite se passe dans onAuthStateChanged.
+  } catch (e) {
+    console.error(e);
+    showScreen('login');
+    loginError(explain(e));
+    offerWindow();
+  } finally {
+    finishing = false;
+  }
+}
+
+function nonceOf(token) {
+  try {
+    const part = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    return JSON.parse(atob(part)).nonce;
+  } catch { return undefined; }
+}
+
+async function signInWithGoogleTokens({ id_token: idToken, access_token: accessToken }) {
+  try {
+    return await signInWithCredential(auth, GoogleAuthProvider.credential(idToken));
+  } catch (e) {
+    // Même compte, autre preuve : utile si Firebase refuse le premier jeton.
+    if (!accessToken || e.code === 'auth/network-request-failed' || e.code === 'auth/user-disabled') throw e;
+    console.warn('Jeton d\'identité refusé, essai avec le jeton d\'accès :', e.code);
+    return signInWithCredential(auth, GoogleAuthProvider.credential(null, accessToken));
+  }
+}
+
+/** Revenu sur la page sans réponse de Google (bouton retour, page d'erreur Google). */
+function reportInterrupted() {
+  if (!takeAttempt()) return;
+  loginError('La connexion avec Google n\'est pas allée au bout. Réessaie, ou utilise l\'autre méthode.');
+  offerWindow();
+}
+
+/** Deuxième méthode : la fenêtre Google, préparée seulement quand on la propose. */
+function offerWindow() {
+  if (!isIos) return;
+  $('login-window').hidden = false;
+  prepareGoogle();
+}
+
+// Safari peut ressortir la page de sa mémoire, telle qu'elle était au départ vers Google.
+window.addEventListener('pageshow', (e) => {
+  if (!e.persisted || S || !isIos) return;
+  loginHint('');
+  reportInterrupted();
+});
+
+// ── Connexion par fenêtre (ordinateur, Android) ──
+// Sur mobile, la fenêtre Google ne peut s'ouvrir que si son cadre est déjà chargé
 // au moment de l'appui. On le prépare donc à l'avance, sans bloquer l'écran.
+let google = null;
 let googleReady = false;
 let loginWanted = false; // appui reçu avant que la fenêtre soit prête
 
 function prepareGoogle() {
+  if (google) return;
+  google = googleWindow();
   const late = setTimeout(() => {
     loginError('Google met trop de temps à répondre. Vérifie ta connexion, désactive ton bloqueur de contenu pour ce site, puis recharge la page.', true);
   }, 12_000);
@@ -424,7 +549,7 @@ function prepareGoogle() {
     googleReady = true;
     clearTimeout(late);
     if ($('login-error').textContent.startsWith('Google met trop de temps')) loginError('');
-    if (loginWanted) loginHint('C\'est prêt. Appuie de nouveau sur « Continuer avec Google ».');
+    if (loginWanted) loginHint('C\'est prêt. Appuie de nouveau.');
   });
 }
 
@@ -440,8 +565,7 @@ const flag = {
   },
 };
 
-async function login() {
-  const button = $('btn-login');
+async function loginWithWindow(button) {
   if (button.disabled) return;
   if (!googleReady) {
     loginWanted = true;
@@ -454,12 +578,23 @@ async function login() {
   button.disabled = true;
   button.classList.add('busy');
   const release = () => { button.disabled = false; button.classList.remove('busy'); };
+  const stuck = () => loginError('La fenêtre Google n\'a pas transmis la connexion. Ferme-la si elle est blanche, autorise les pop-up pour ce site, puis réessaie.', true);
   // Aucune réponse alors que la page est restée au premier plan : on rend la main.
   const guard = setTimeout(() => {
     if (document.visibilityState !== 'visible' || !document.hasFocus()) return;
     release();
-    loginError('La connexion n\'a pas abouti. Autorise les fenêtres pop-up pour ce site et réessaie, ou recharge la page.', true);
+    stuck();
   }, 15_000);
+  // Revenu ici alors que la fenêtre Google n'a rien transmis (page restée blanche).
+  let backTimer = null;
+  const cameBack = () => {
+    clearTimeout(backTimer);
+    if (document.visibilityState !== 'visible') return;
+    backTimer = setTimeout(() => { if ($('splash').hidden && document.hasFocus()) { release(); stuck(); } }, 8000);
+  };
+  document.addEventListener('visibilitychange', cameBack);
+  window.addEventListener('focus', cameBack);
+  loginHint('Termine la connexion dans la fenêtre Google, puis reviens ici.');
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({ prompt: 'select_account' });
   try {
@@ -471,9 +606,9 @@ async function login() {
   } catch (e) {
     if (!$('splash').hidden) showScreen('login');
     const noPopup = ['auth/popup-blocked', 'auth/operation-not-supported-in-this-environment'];
-    if (noPopup.includes(e.code)) {
-      // Fenêtre impossible (réglage de Safari, navigateur intégré) : on passe
-      // par une redirection complète.
+    if (noPopup.includes(e.code) && !isIos) {
+      // Fenêtre impossible (réglage du navigateur) : on passe par une redirection
+      // complète. Pas sur iPhone, où elle finirait aussi sur une page blanche.
       try {
         flag.set();
         await signInWithRedirect(google, provider);
@@ -489,8 +624,17 @@ async function login() {
     }
   } finally {
     clearTimeout(guard);
+    clearTimeout(backTimer);
+    document.removeEventListener('visibilitychange', cameBack);
+    window.removeEventListener('focus', cameBack);
+    loginHint('');
     release();
   }
+}
+
+function login() {
+  if (isIos) loginDirect();
+  else loginWithWindow($('btn-login'));
 }
 
 async function logout() {
@@ -547,11 +691,12 @@ function start() {
   }
 
   // L'écran de connexion est déjà visible (index.html) : rien ici ne le retarde.
-  loginWanted = !$('login-hint').hidden;
+  loginWanted = !isIos && !$('login-hint').hidden;
   loginError('');
-  prepareGoogle();
+  if (isIos) loginHint('');
+  else prepareGoogle();
 
-  const redirect = getRedirectResult(google)
+  const redirect = isIos ? null : getRedirectResult(google)
     .then(async (result) => {
       if (!result) return {};
       await updateCurrentUser(auth, result.user);
@@ -561,6 +706,7 @@ function start() {
 
   // Session illisible (stockage de l'iPhone bloqué) : on montre quand même l'écran.
   const late = setTimeout(() => {
+    if (finishing) return;
     showScreen('login');
     loginError('La vérification de ta session est plus longue que prévu. Recharge la page si rien ne change.', true);
   }, 6000);
@@ -571,13 +717,21 @@ function start() {
     if (user) {
       flag.take();
       startSession(user);
+    } else if (finishing) {
+      // Réponse de Google en cours de vérification : on garde l'écran d'attente.
+      endSession();
     } else {
       endSession();
       rememberSession(false);
       showScreen('login');
-      reportRedirect(redirect);
+      if (isIos) reportInterrupted();
+      else reportRedirect(redirect);
     }
   });
+  if (window.vibeReturn) {
+    finishDirect(window.vibeReturn);
+    window.vibeReturn = null;
+  }
 }
 
 // ═════════════ Session ═════════════
@@ -617,7 +771,16 @@ async function startSession(user) {
     return;
   }
   if (id !== sessionId) return;
+  try {
+    openSession(user);
+  } catch (e) {
+    console.error(e);
+    showFatal('L\'app n\'a pas pu s\'ouvrir', 'Ta connexion a réussi, mais l\'affichage a échoué. Recharge la page.',
+      { retry: () => location.reload(), canLogout: true });
+  }
+}
 
+function openSession(user) {
   S = {
     uid: user.uid,
     code: '',
@@ -897,12 +1060,24 @@ function render() {
   renderTimer = setTimeout(() => {
     renderTimer = null;
     if (!S) return;
-    renderTabs();
-    if (S.tab === 'messages') renderConversations();
-    if (S.tab === 'contacts') renderContacts();
-    if (S.tab === 'profil') renderProfile();
-    if (chat) renderChat();
+    try {
+      draw();
+    } catch (e) {
+      console.error(e);
+      if (!drawFailed) toast('Un affichage a échoué. Recharge la page si quelque chose manque.', 'error');
+      drawFailed = true;
+    }
   }, 16);
+}
+
+let drawFailed = false;
+
+function draw() {
+  renderTabs();
+  if (S.tab === 'messages') renderConversations();
+  if (S.tab === 'contacts') renderContacts();
+  if (S.tab === 'profil') renderProfile();
+  if (chat) renderChat();
 }
 
 // ── Photos et avatars ──
@@ -2240,6 +2415,7 @@ function setupViewport() {
   const fit = () => {
     if (vv && vv.scale > 1.01) return; // zoom volontaire : on ne touche à rien
     const height = vv ? vv.height : window.innerHeight;
+    if (height < 80) return; // onglet en arrière-plan : une hauteur nulle viderait l'écran
     const top = vv ? Math.max(0, vv.offsetTop) : 0;
     const keyboard = Math.max(0, window.innerHeight - height - top);
     css.setProperty('--vh', `${height}px`);
@@ -2252,6 +2428,8 @@ function setupViewport() {
     vv.addEventListener('scroll', fit);
   }
   window.addEventListener('resize', fit);
+  window.addEventListener('pageshow', fit);
+  document.addEventListener('visibilitychange', fit);
   fit();
 }
 
@@ -2273,6 +2451,7 @@ function setupStaticUi() {
   }
 
   $('btn-login').addEventListener('click', login);
+  $('login-window').addEventListener('click', () => loginWithWindow($('login-window')));
   $('fatal-logout').addEventListener('click', leave);
   $('btn-logout').addEventListener('click', logout);
   $('btn-new').addEventListener('click', openNewMessage);

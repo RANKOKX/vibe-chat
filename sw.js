@@ -5,7 +5,7 @@
 //
 // À chaque publication, augmente VERSION : l'ancien cache est supprimé.
 
-const VERSION = '1.0.1';
+const VERSION = '1.0.2';
 const CACHE = `vibechat-${VERSION}`;
 const SDK = 'https://www.gstatic.com/firebasejs/13.5.1/';
 

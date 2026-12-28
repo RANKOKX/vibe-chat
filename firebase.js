@@ -26,25 +26,24 @@ export const isConfigured = ['apiKey', 'authDomain', 'projectId', 'appId']
   .every((k) => firebaseConfig[k] && !firebaseConfig[k].startsWith('REMPL'));
 
 export let auth = null; // la session de l'utilisateur
-export let google = null; // sert uniquement à ouvrir la fenêtre Google
 export let db = null;
+
+// Identifiant public du client Google de ce projet Firebase (Google Cloud, API et
+// services, Identifiants, « Web client (auto created by Google Service) »). Il sert
+// à la connexion directe sur iPhone, voir le README.
+export const googleClientId = '387282293396-kjbfhpobpgu6cfq40fgqmka7n5rd3tcm.apps.googleusercontent.com';
 
 if (isConfigured) {
   const app = initializeApp(firebaseConfig);
   // Deux instances, et c'est voulu. Sur iPhone, une instance capable d'ouvrir la
   // fenêtre Google attend le cadre de Google (jusqu'à une minute si le réseau est
   // lent) avant de dire si quelqu'un est connecté : la page restait blanche.
-  // « auth » lit donc la session sans attendre Google, et « google » prépare la
-  // fenêtre à part.
+  // « auth » lit donc la session sans attendre Google, et googleWindow() prépare
+  // la fenêtre à part, seulement si on s'en sert.
   auth = initializeAuth(app, {
     persistence: [indexedDBLocalPersistence, browserLocalPersistence, browserSessionPersistence],
   });
-  google = initializeAuth(initializeApp(firebaseConfig, 'google'), {
-    persistence: inMemoryPersistence,
-    popupRedirectResolver: browserPopupRedirectResolver,
-  });
   auth.languageCode = 'fr';
-  google.languageCode = 'fr';
   // Cache local : ouverture rapide, et les messages écrits hors connexion
   // partent au retour du réseau.
   db = initializeFirestore(app, {
@@ -52,8 +51,21 @@ if (isConfigured) {
   });
 }
 
+let popupAuth = null;
+
+export function googleWindow() {
+  if (!popupAuth) {
+    popupAuth = initializeAuth(initializeApp(firebaseConfig, 'google'), {
+      persistence: inMemoryPersistence,
+      popupRedirectResolver: browserPopupRedirectResolver,
+    });
+    popupAuth.languageCode = 'fr';
+  }
+  return popupAuth;
+}
+
 export {
-  GoogleAuthProvider, signInWithPopup, signInWithRedirect, getRedirectResult,
+  GoogleAuthProvider, signInWithCredential, signInWithPopup, signInWithRedirect, getRedirectResult,
   onAuthStateChanged, signOut, updateCurrentUser,
 } from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js';
 
