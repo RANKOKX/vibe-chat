@@ -1,0 +1,39 @@
+name: extract-vibe130
+on:
+  push:
+    branches: [vibe130]
+    paths: [vibe130.zip]
+permissions:
+  contents: write
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          set -eu
+          relay=$(grep -m1 'vercel.app' push.js || true)
+          mkdir -p /tmp/out
+          unzip -o vibe130.zip -d /tmp/out
+          rm -rf /tmp/out/__MACOSX
+          src=/tmp/out
+          count=$(find /tmp/out -mindepth 1 -maxdepth 1 | wc -l)
+          if [ "$count" -eq 1 ]; then
+            only=$(find /tmp/out -mindepth 1 -maxdepth 1)
+            if [ -d "$only" ]; then src="$only"; fi
+          fi
+          find "$src" -type f | sort
+          test -f "$src/firestore.rules"
+          rm -rf "$src/relais" "$src/.github"
+          rm -f "$src/firebase.js"
+          cp -a "$src"/. .
+          if [ -n "$relay" ] && ! grep -q 'vercel.app' push.js; then
+            export RELAY_LINE="$relay"
+            python3 -c "import os,re; s=open('push.js').read(); s=re.sub(r'.*RELAY.*', os.environ['RELAY_LINE'].strip(), s, count=1); open('push.js','w').write(s)"
+          fi
+          rm -f vibe130.zip .github/workflows/extract-vibe130.yml
+          git config user.name RANKOKX
+          git config user.email gabrielpezzoli03@gmail.com
+          git add -A
+          git commit -m "VibeChat 1.3.0"
+          git push origin HEAD:vibe130
