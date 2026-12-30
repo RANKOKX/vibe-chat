@@ -1,6 +1,6 @@
 # VibeChat
 
-Messagerie privée en temps réel, en français, pensée d'abord pour l'iPhone : à deux ou en petit groupe, avec textes, photos, vocaux, réponses, chat éphémère, appels et notifications.
+Messagerie privée en temps réel, en français, pensée d'abord pour l'iPhone : à deux ou en petit groupe, avec textes, photos, vocaux, réponses, réactions, thèmes, notes, chat éphémère, appels et notifications.
 HTML, CSS et JavaScript sans build, reliés à Firebase Auth et Firestore (plan Spark gratuit).
 Le site est prévu pour `https://rankokx.github.io/vibe-chat/`. Il demande iOS 15.4 ou plus récent, ou un navigateur récent sur ordinateur et Android.
 
@@ -12,6 +12,7 @@ Le site est prévu pour `https://rankokx.github.io/vibe-chat/`. Il demande iOS 1
 | `style.css` | Apparence, modes clair et sombre |
 | `app.js` | L'application |
 | `calls.js` | Appels audio et vidéo, chargés à part : s'ils échouent, le reste continue |
+| `extras.js` | Emojis, visionneuse, photos partagées, transfert, recherche, thèmes, surnoms et notes, chargés à part |
 | `push.js` | Notifications, chargées à part. Contient l'adresse du relais (`RELAY`) |
 | `admin.js` | Panneau d'administration, chargé seulement pour l'administrateur |
 | `relais/api/notify.mjs` | Relais de notifications, à installer hors de GitHub Pages (étape 7) |
@@ -87,7 +88,19 @@ Sur iPhone (iOS 16.4 ou plus récent), chacun ajoute VibeChat à l'écran d'accu
 
 ### Publier une mise à jour
 
-Envoie les fichiers modifiés et augmente `VERSION` en haut de `sw.js` (et de `app.js` pour l'affichage). En ligne, l'app charge toujours les fichiers du site : la nouvelle version apparaît au prochain chargement. Si `firestore.rules` change, republie-le dans la console **avant** d'envoyer les fichiers : GitHub ne le fait pas. Les règles 1.2.0 acceptent aussi l'app 1.1.0.
+Envoie les fichiers modifiés et augmente `VERSION` en haut de `sw.js` (et de `app.js` pour l'affichage). En ligne, l'app charge toujours les fichiers du site : la nouvelle version apparaît au prochain chargement. Si `firestore.rules` change, republie-le dans la console **avant** d'envoyer les fichiers : GitHub ne le fait pas. Les règles 1.3.0 acceptent aussi l'app 1.2.0. À l'inverse, tant qu'elles ne sont pas publiées, les nouveautés de l'app 1.3.0 affichent un message qui le dit et le reste fonctionne.
+
+## Gestes et raccourcis
+
+| Où | Geste | Effet |
+|---|---|---|
+| Message | appui long (clic droit sur ordinateur) | réagir, répondre, transférer, copier, modifier, supprimer |
+| Message | double appui | ❤️ |
+| Message | glisser vers la droite | répondre |
+| Conversation | glisser vers la gauche | voir l'heure de chaque message |
+| Photo | toucher, puis pincer ou double appui | plein écran et zoom ; glisser sur le côté pour la suivante, vers le bas pour fermer |
+| Liste | appui long (clic droit) | épingler, mettre en sourdine, marquer comme non lu |
+| Nom en haut de la conversation | toucher | paramètres : recherche, sourdine, épingle, thème, surnoms, photos partagées, chat éphémère |
 
 ## Administration
 
@@ -110,22 +123,23 @@ Les heures sont toujours celles du serveur.
 
 | Chemin | Contenu | Lecture | Écriture |
 |---|---|---|---|
-| `users/{uid}` | `name`, `bio`, `photoURL`, `photoV`, `createdAt`, `updatedAt` | connecté, un profil à la fois ; l'administrateur les liste | son propriétaire |
+| `users/{uid}` | `name`, `bio`, `photoURL`, `photoV`, `createdAt`, `updatedAt`, et selon l'usage `note`, `noteAt` | connecté, un profil à la fois ; l'administrateur les liste | son propriétaire |
 | `users/{uid}/private/account` | `code`, `updatedAt` | soi seul | soi, avec `codes/` dans la même opération |
+| `users/{uid}/private/prefs` | `pins` (3 au plus), `marks` (non lus à la main), `online`, `read`, `updatedAt` | soi seul | soi |
 | `users/{uid}/friends/{ami}` | `by`, `code`, `since` | soi seul | l'un des deux amis, toujours des deux côtés |
 | `users/{uid}/blocks/{bloqué}` | `at` | soi seul | soi |
 | `codes/{CODE}` | `uid`, `createdAt` | connecté, un code à la fois | son propriétaire |
 | `photos/{uid}` | `data` (JPEG base64), `v`, `updatedAt` | connecté | son propriétaire, 200 000 caractères au plus |
-| `presence/{uid}` | `online`, `lastSeen` | ses amis et l'administrateur | soi |
+| `presence/{uid}` | `online`, `lastSeen` | ses amis et l'administrateur | soi, qui peut aussi la retirer |
 | `barred/{uid}` | `state` (`banned` ou `waiting`), `at`. Présent : compte sans accès | soi et l'administrateur | l'administrateur ; un nouveau compte peut se mettre en attente |
 | `settings/approval` | `at`. Présent : les nouveaux comptes sont validés un par un | connecté | l'administrateur |
 | `users/{uid}/push/{appareil}` | adresse et clés de notification d'un appareil, `at` | soi et ses amis | soi |
-| `conversations/{uidA_uidB}` | `members`, `createdAt`, `last`, `unread`, `readAt`, et selon l'usage `eph`, `inside`, `call` | les deux membres | les deux membres, selon l'action |
-| `conversations/…/messages/{id}` | `from`, `kind`, `text`, `w`, `h`, `likes`, `deleted`, `at`, et selon l'usage `reply`, `dur`, `wave` | les deux membres | l'auteur ; chacun gère sa réaction |
+| `conversations/{uidA_uidB}` | `members`, `createdAt`, `last`, `unread`, `readAt`, et selon l'usage `eph`, `inside`, `call`, `theme`, `nick`, `mute` | les deux membres | les deux membres, selon l'action |
+| `conversations/…/messages/{id}` | `from`, `kind`, `text`, `w`, `h`, `likes`, `deleted`, `at`, et selon l'usage `reply`, `dur`, `wave`, `edited`, `fwd`, `once` | les deux membres | l'auteur ; chacun gère sa réaction ; le destinataire ouvre une photo à vue unique |
 | `conversations/…/media/{id}` | `from`, `data` (base64), `at`, `mime` pour un vocal | les deux membres | l'auteur, 500 000 caractères pour une image, 900 000 pour un vocal |
 | `conversations/…/typing/{uid}` | `on`, `at` | les deux membres | soi |
 | `conversations/…/calls/{id}` | `from`, `kind`, `offer`, `answer`, `at`, effacé à la fin de l'appel | les deux membres | l'appelant, puis la réponse de l'autre |
-| `groups/{id}` | `name`, `members` (9 au plus), `admin`, `createdAt`, `last`, `readAt` | ses membres | ses membres, selon l'action |
+| `groups/{id}` | `name`, `members` (9 au plus), `admin`, `createdAt`, `last`, `readAt`, et selon l'usage `theme`, `mute` | ses membres | ses membres, selon l'action |
 | `groups/…/messages`, `media`, `typing`, `push` | comme ci-dessus | ses membres | ses membres |
 
 Choix à connaître :
@@ -136,6 +150,14 @@ Choix à connaître :
 - **Suppression.** Le texte et l'image sont vraiment effacés de la base ; il reste la mention « Message supprimé ».
 - **Chat éphémère.** Quand les deux ont lu puis quitté la conversation, messages, photos et vocaux sont effacés de la base, y compris ceux d'avant l'activation. Un message pas encore lu est gardé jusqu'à sa lecture. Sans serveur, c'est l'app du dernier parti qui efface ; si les deux apps sont fermées d'un coup, l'effacement a lieu à la prochaine ouverture de l'une d'elles. Une personne sans nouvelles depuis 2 min 30 est considérée comme partie. Chacun des deux peut activer ou couper ce mode.
 - **Réponses.** Seul l'identifiant du message cité est enregistré : si le message est supprimé, la citation l'est aussi.
+- **Réactions.** Une par personne et par message, dans `likes`. Le cœur garde la valeur `true` des versions précédentes ; les autres sont l'emoji lui-même.
+- **Modification.** Texte seulement, par son auteur, dans les 15 minutes. Les règles vérifient le délai avec l'heure du serveur, et la mention « Modifié » est obligatoire.
+- **Photo à voir une seule fois.** À deux seulement. Quand le destinataire l'ouvre, l'image est effacée de la base dans la même opération. L'expéditeur ne peut pas la rouvrir. Rien n'empêche une capture d'écran, et un ami resté sur l'app 1.2.0 la voit comme une photo normale.
+- **Thème et surnoms.** Ils sont communs à la conversation : les deux voient le changement.
+- **Sourdine, épingles, non lu à la main.** Ils ne concernent que soi. La sourdine coupe les notifications, pas les messages ; l'autre membre pourrait techniquement la lire dans la base.
+- **Notes.** 60 caractères, visibles 24 heures dans la liste des amis. Une note expirée n'est plus affichée ; elle est remplacée ou retirée à la suivante.
+- **Statut d'activité et confirmations de lecture.** Réglables dans **Profil**, et réciproques : qui les masque ne voit plus ceux des autres. Les groupes gardent « Vu par… ».
+- **Brouillons.** Ils restent sur l'appareil, et sont effacés à la déconnexion.
 - **Groupes.** L'administrateur invite ses propres amis, retire des membres et renomme. S'il part, le plus ancien membre le remplace. Le dernier parti efface tout.
 - **Notifications.** Elles disent qui écrit, jamais ce qui est écrit. L'app de l'expéditeur les chiffre pour l'appareil du destinataire. L'adresse change dès qu'un ami est retiré ou bloqué.
 - **Images et vocaux.** Ils sont rangés à part et chargés seulement quand ils approchent de l'écran.
@@ -172,7 +194,11 @@ Quand un quota est atteint, l'app le dit. Les compteurs repartent à zéro chaqu
 
 **Suppression de compte.** Elle n'est pas dans l'app : elle se fait dans la console Firebase.
 
-**Hors périmètre.** Pas d'envoi de vidéos ni d'appels de groupe.
+**Photos partagées.** 300 photos au plus dans la galerie d'une conversation.
+
+**Recherche.** Dans une conversation, elle parcourt les messages en remontant : une très longue conversation coûte 1 lecture par message parcouru.
+
+**Hors périmètre.** Pas d'envoi de vidéos, de GIF ni d'autocollants, pas d'aperçu des liens, pas de photo de groupe, de stories ni d'appels de groupe.
 
 ## À tester avec deux comptes réels
 
@@ -180,7 +206,7 @@ Quand un quota est atteint, l'app le dit. Les compteurs repartent à zéro chaqu
 2. Fermeture et réouverture : la session doit rester ouverte.
 3. Ajout par code depuis un téléphone : l'autre voit le contact et la conversation apparaître sans recharger.
 4. Textes et photo dans les deux sens : badge, « Envoyé » puis « Vu », « en train d'écrire… », présence.
-5. Double-appui (❤️), appui long (options), suppression d'un message et d'une photo.
+5. Double appui (❤️), appui long (réactions et options), suppression d'un message et d'une photo.
 6. Clavier de l'iPhone : le champ et le dernier message doivent rester visibles.
 7. Photo de profil prise avec l'iPhone (HEIC), recadrage à deux doigts, retour à la photo Google.
 8. Changement de code : l'ancien doit être refusé.
@@ -193,3 +219,9 @@ Quand un quota est atteint, l'app le dit. Les compteurs repartent à zéro chaqu
 15. Groupe à trois : messages, « Vu par… », retrait d'un membre, départ.
 16. Administration : bannir un compte de test pendant qu'il a l'app ouverte, vérifier qu'il est déconnecté, puis l'autoriser de nouveau.
 17. Notifications : app sur l'écran d'accueil, case cochée, app fermée, message envoyé par l'autre.
+18. Modifier un message juste après l'envoi, et vérifier « Modifié » chez l'autre.
+19. Plusieurs photos d'un coup, puis plein écran : pincer, passer à la suivante, enregistrer.
+20. Photo à voir une seule fois : l'autre l'ouvre, la ferme, et ne peut plus la rouvrir.
+21. Thème, surnom, recherche et photos partagées depuis les paramètres de la conversation.
+22. Liste : épingler, mettre en sourdine, marquer comme non lu, filtres, note visible chez l'autre.
+23. Profil : couper le statut d'activité et les confirmations de lecture, et regarder l'écran de l'autre.

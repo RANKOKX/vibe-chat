@@ -126,6 +126,12 @@
             <span class="search-icon"></span>
             <input id="search" type="search" placeholder="Rechercher" aria-label="Rechercher une conversation ou un contact" autocomplete="off" autocapitalize="off" enterkeyhint="search">
           </div>
+          <div id="notes" class="notes" aria-label="Notes" hidden></div>
+          <div id="filters" class="filters" role="group" aria-label="Filtrer les conversations" hidden>
+            <button type="button" data-filter="all" aria-pressed="true">Toutes</button>
+            <button type="button" data-filter="unread" aria-pressed="false">Non lues</button>
+            <button type="button" data-filter="groups" aria-pressed="false">Groupes</button>
+          </div>
           <div id="conv-list" class="list"></div>
         </section>
 
@@ -171,6 +177,22 @@
               <input id="f-notif" type="checkbox" role="switch">
             </label>
 
+            <label class="switch" for="f-online">
+              <span>
+                <strong>Statut d'activité</strong>
+                <span class="fine">Tes amis voient quand tu es en ligne. Si tu le coupes, tu ne vois plus le leur non plus.</span>
+              </span>
+              <input id="f-online" type="checkbox" role="switch">
+            </label>
+
+            <label class="switch" for="f-read">
+              <span>
+                <strong>Confirmations de lecture</strong>
+                <span class="fine">« Vu » sous les messages à deux. Si tu les coupes, tu ne vois plus celles des autres. Les groupes ne changent pas.</span>
+              </span>
+              <input id="f-read" type="checkbox" role="switch">
+            </label>
+
             <h3>Mes contacts</h3>
             <div id="me-contacts" class="list"></div>
 
@@ -212,6 +234,13 @@
           <button id="btn-video" class="icon-btn" type="button" aria-label="Appel vidéo" hidden></button>
           <button id="chat-info" class="icon-btn" type="button" aria-label="Paramètres de la conversation"></button>
         </header>
+        <div id="chat-search" class="chat-search" role="search" hidden>
+          <input id="chat-search-input" type="search" placeholder="Rechercher dans la conversation" aria-label="Rechercher dans la conversation" autocomplete="off" autocapitalize="off" enterkeyhint="search">
+          <span id="chat-search-count" class="fine" role="status"></span>
+          <button id="chat-search-up" class="icon-btn" type="button" aria-label="Résultat plus ancien"></button>
+          <button id="chat-search-down" class="icon-btn" type="button" aria-label="Résultat plus récent"></button>
+          <button id="chat-search-close" class="icon-btn" type="button" aria-label="Fermer la recherche"></button>
+        </div>
         <p id="eph-bar" class="eph-bar" hidden>Chat éphémère : tout s'efface quand vous êtes partis tous les deux.</p>
 
         <div class="msgs-wrap">
@@ -240,12 +269,14 @@
         </div>
 
         <form id="composer" class="composer" autocomplete="off">
-          <button id="btn-image" class="icon-btn round" type="button" aria-label="Envoyer une image"></button>
+          <button id="btn-image" class="cam" type="button" aria-label="Envoyer des photos"></button>
           <div class="field">
             <textarea id="input" rows="1" maxlength="2000" placeholder="Écris un message…" aria-label="Écrire un message" enterkeyhint="send"></textarea>
             <span id="counter" class="counter" hidden></span>
           </div>
-          <button id="btn-mic" class="icon-btn round" type="button" aria-label="Enregistrer un vocal"></button>
+          <button id="btn-emoji" class="icon-btn" type="button" aria-label="Ajouter un emoji" hidden></button>
+          <button id="btn-mic" class="icon-btn" type="button" aria-label="Enregistrer un vocal"></button>
+          <button id="btn-heart" class="icon-btn" type="button" aria-label="Envoyer un cœur"></button>
           <button id="btn-send" class="send" type="submit" aria-label="Envoyer" disabled hidden></button>
         </form>
       </div>
@@ -254,7 +285,7 @@
 </div>
 
 <input id="file-photo" type="file" accept="image/*" hidden>
-<input id="file-image" type="file" accept="image/*" hidden>
+<input id="file-image" type="file" accept="image/*" multiple hidden>
 <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
 
 <script type="module" src="app.js" onerror="vibeFail('VibeChat n\'a pas pu se charger. Vérifie ta connexion internet, puis recharge la page.')"></script>

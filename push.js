@@ -263,7 +263,7 @@ export function createPush(app) {
       const warn = (e) => console.warn('Notification non affichée :', e.name || e);
       if (c.call?.state === 'ringing' && c.call.id !== callId && c.call.from !== app.me() && app.serverNow() - c.call.at < 40_000) {
         show(c.cid, app.titleOf(c), c.call.kind === 'video' ? 'Appel vidéo entrant' : 'Appel audio entrant').catch(warn);
-      } else if (c.last && c.last.id !== lastId && c.last.from !== app.me() && c.unread) {
+      } else if (c.last && c.last.id !== lastId && c.last.from !== app.me() && c.unread && !c.mute?.[app.me()]) {
         show(c.cid, app.titleOf(c), wording(c.last.kind, c.last.text, c.group ? app.nameOf(c.last.from) : '')).catch(warn);
       }
     }
