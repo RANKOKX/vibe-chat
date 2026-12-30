@@ -77,11 +77,12 @@ service cloud.firestore {
     }
 
     // ───────────── Messages : forme commune aux conversations et aux groupes ─────────────
-    // « reply », « dur » et « wave » sont facultatifs : les messages écrits par
-    // une version plus ancienne de l'app restent valides.
+    // « reply », « dur », « wave », « fwd » (transféré) et « once » (photo à voir une
+    // fois) sont facultatifs : les messages écrits par une version plus ancienne de
+    // l'app restent valides.
 
     function validMessage(d) {
-      return d.keys().hasOnly(['from', 'kind', 'text', 'w', 'h', 'likes', 'deleted', 'at', 'reply', 'dur', 'wave'])
+      return d.keys().hasOnly(['from', 'kind', 'text', 'w', 'h', 'likes', 'deleted', 'at', 'reply', 'dur', 'wave', 'fwd', 'once'])
         && d.keys().hasAll(['from', 'kind', 'text', 'w', 'h', 'likes', 'deleted', 'at'])
         && d.from == me()
         && d.at == request.time
@@ -91,6 +92,8 @@ service cloud.firestore {
         && d.w is int && d.h is int
         && d.get('reply', '') is string && d.get('reply', '').matches('[A-Za-z0-9]{0,40}')
         && d.get('dur', 0) is int && d.get('wave', '') is string
+        && d.get('fwd', true) == true
+        && (!('once' in d) || (d.kind == 'image' && d.once == 'new'))
         && (validText(d) || validImage(d) || validAudio(d) || validCall(d));
     }
 
@@ -142,14 +145,16 @@ service cloud.firestore {
               : d.data.size() <= 500000);
     }
 
-    // ❤️ : je ne peux ajouter ou retirer que ma propre réaction.
+    // Réaction : la mienne seulement. true vaut ❤️, sinon c'est l'emoji lui-même.
     function likesMine() {
       let before = resource.data;
       let after = request.resource.data;
       return before.deleted == false
         && after.diff(before).affectedKeys().hasOnly(['likes'])
         && after.likes.diff(before.likes).affectedKeys().hasOnly([me()])
-        && (!(me() in after.likes) || after.likes[me()] == true);
+        && (!(me() in after.likes)
+            || after.likes[me()] == true
+            || (after.likes[me()] is string && after.likes[me()].size() >= 1 && after.likes[me()].size() <= 16));
     }
 
     // Suppression : seulement mes messages, et le contenu est vidé.
@@ -164,6 +169,30 @@ service cloud.firestore {
         && after.likes.size() == 0
         && after.w == 0 && after.h == 0
         && after.get('dur', 0) == 0 && after.get('wave', '') == '';
+    }
+
+    // Modification : mon texte, pendant 15 minutes, et cela se voit (« edited »).
+    function editsMine() {
+      let before = resource.data;
+      let after = request.resource.data;
+      return before.from == me()
+        && before.kind == 'text'
+        && before.deleted == false
+        && after.diff(before).affectedKeys().hasOnly(['text', 'edited'])
+        && after.edited == true
+        && after.text is string && after.text.size() > 0 && after.text.size() <= 2000
+        && request.time < before.at + duration.value(15, 'm');
+    }
+
+    // Photo à voir une fois : la personne qui la reçoit la marque comme vue.
+    function opensOnce() {
+      let before = resource.data;
+      let after = request.resource.data;
+      return before.from != me()
+        && before.deleted == false
+        && before.get('once', '') == 'new'
+        && after.diff(before).affectedKeys().hasOnly(['once'])
+        && after.once == 'seen';
     }
 
     // Aperçu du dernier message, écrit en même temps que lui.
@@ -189,18 +218,44 @@ service cloud.firestore {
         && after.last.text == '';
     }
 
+    // Mon dernier message est modifié : l'aperçu suit.
+    function editsLast() {
+      let before = resource.data;
+      let after = request.resource.data;
+      return after.diff(before).affectedKeys().hasOnly(['last'])
+        && before.last != null
+        && before.last.from == me()
+        && before.last.kind == 'text'
+        && after.last.diff(before.last).affectedKeys().hasOnly(['text'])
+        && after.last.text is string && after.last.text.size() <= 120;
+    }
+
+    // Sourdine : la mienne seulement.
+    function mutesMine() {
+      let before = resource.data.get('mute', {});
+      let after = request.resource.data.get('mute', {});
+      return after == before
+        || (after.diff(before).affectedKeys().hasOnly([me()])
+            && (!(me() in after) || after[me()] == true));
+    }
+
+    function validTheme(d) {
+      return d.get('theme', '') is string && d.get('theme', '').matches('[a-z]{0,12}');
+    }
+
     // ───────────── Profils publics ─────────────
 
     match /users/{uid} {
 
       function validProfile(d) {
-        return d.keys().hasOnly(['name', 'bio', 'photoURL', 'photoV', 'createdAt', 'updatedAt'])
+        return d.keys().hasOnly(['name', 'bio', 'photoURL', 'photoV', 'createdAt', 'updatedAt', 'note', 'noteAt'])
           && d.keys().hasAll(['name', 'bio', 'photoURL', 'photoV', 'createdAt', 'updatedAt'])
           && d.name is string && d.name.size() >= 1 && d.name.size() <= 40
           && d.bio is string && d.bio.size() <= 150
           && d.photoURL is string && d.photoURL.size() <= 1000
           && (d.photoURL == '' || d.photoURL.matches('https://[a-z0-9-]+[.]googleusercontent[.]com/.*'))
           && d.photoV is int && d.photoV >= 0
+          && d.get('note', '') is string && d.get('note', '').size() <= 60
           && d.updatedAt == request.time;
       }
 
@@ -219,6 +274,7 @@ service cloud.firestore {
       allow create: if isMe(uid)
         && validProfile(request.resource.data)
         && request.resource.data.photoV == 0
+        && !('note' in request.resource.data) && !('noteAt' in request.resource.data)
         && request.resource.data.createdAt == request.time
         && existsAfter(/databases/$(database)/documents/users/$(uid)/private/account)
         // Validation activée : le compte naît en attente d'un accord.
@@ -229,12 +285,29 @@ service cloud.firestore {
       allow update: if isMe(uid)
         && validProfile(request.resource.data)
         && request.resource.data.createdAt == resource.data.createdAt
+        // Note de 24 h : datée par le serveur, ou inchangée.
+        && (request.resource.data.get('noteAt', null) == resource.data.get('noteAt', null)
+            || request.resource.data.noteAt == request.time)
         && (request.resource.data.photoV == resource.data.photoV
             || photoMatches(request.resource.data.photoV));
 
-      // ── Mon code ami : visible par moi seul ──
+      // ── Mon code ami et mes préférences : visibles par moi seul ──
       match /private/{docId} {
         allow get: if isMe(uid);
+
+        // Épingles, non-lus gardés, statut d'activité, confirmations de lecture.
+        function validPrefs(d) {
+          return d.keys().hasOnly(['pins', 'marks', 'online', 'read', 'updatedAt'])
+            && d.keys().hasAll(['pins', 'marks', 'online', 'read', 'updatedAt'])
+            && d.pins is list && d.pins.size() <= 3
+            && d.marks is list && d.marks.size() <= 100
+            && d.online is bool && d.read is bool
+            && d.updatedAt == request.time;
+        }
+
+        allow create, update: if isMe(uid)
+          && docId == 'prefs'
+          && validPrefs(request.resource.data);
 
         allow create, update: if isMe(uid)
           && docId == 'account'
@@ -386,6 +459,9 @@ service cloud.firestore {
         && request.resource.data.keys().hasOnly(['online', 'lastSeen'])
         && request.resource.data.online is bool
         && request.resource.data.lastSeen == request.time;
+
+      // Statut d'activité masqué : il n'y a plus rien à lire.
+      allow delete: if isMe(uid);
     }
 
     // ───────────── Conversations 1-à-1 ─────────────
@@ -442,6 +518,33 @@ service cloud.firestore {
           && after.readAt.diff(before.readAt).affectedKeys().hasOnly([me()])
           && after.readAt[me()] == request.time
           && insideIsMine();
+      }
+
+      // Lecture sans confirmation : mon compteur repasse à zéro, sans date.
+      function isReadQuietly() {
+        let before = resource.data;
+        let after = request.resource.data;
+        return after.diff(before).affectedKeys().hasOnly(['unread', 'inside'])
+          && after.unread.diff(before.unread).affectedKeys().hasOnly([me()])
+          && after.unread[me()] == 0
+          && insideIsMine();
+      }
+
+      // Thème et surnoms (communs aux deux), sourdine (la mienne).
+      function nickOk(nick, uid) {
+        return !(uid in nick)
+          || (nick[uid] is string && nick[uid].size() >= 1 && nick[uid].size() <= 30);
+      }
+
+      function personalizes() {
+        let after = request.resource.data;
+        let nick = after.get('nick', {});
+        return after.diff(resource.data).affectedKeys().hasOnly(['theme', 'nick', 'mute'])
+          && validTheme(after)
+          && nick is map && nick.keys().hasOnly(after.members)
+          && nickOk(nick, after.members[0]) && nickOk(nick, after.members[1])
+          && mutesMine()
+          && areFriends(me(), otherMember(after.members));
       }
 
       // Chat éphémère : j'entre dans la conversation (date) ou j'en sors (absent).
@@ -503,6 +606,8 @@ service cloud.firestore {
 
       allow update: if isMember(cid)
         && (isRead() || isSend() || isInside() || isEphemeral() || isWiped() || isCall()
+            || isReadQuietly() || personalizes()
+            || (editsLast() && getAfter(/databases/$(database)/documents/conversations/$(cid)/messages/$(resource.data.last.id)).data.edited == true)
             || (clearsLast() && getAfter(/databases/$(database)/documents/conversations/$(cid)/messages/$(resource.data.last.id)).data.deleted == true));
 
       // ── Messages ──
@@ -523,7 +628,9 @@ service cloud.firestore {
           && isLastAfter();
 
         allow update: if isMember(cid)
-          && (erasesMine() || (likesMine() && areFriends(me(), otherMember(cid.split('_')))));
+          && (erasesMine()
+              || opensOnce()
+              || ((likesMine() || editsMine()) && areFriends(me(), otherMember(cid.split('_')))));
 
         // Effacement complet : chat éphémère uniquement.
         allow delete: if isMember(cid) && wipeable(get(/databases/$(database)/documents/conversations/$(cid)).data);
@@ -544,7 +651,8 @@ service cloud.firestore {
 
         allow delete: if isMember(cid)
           && (wipeable(get(/databases/$(database)/documents/conversations/$(cid)).data)
-              || (resource.data.from == me() && getAfter(/databases/$(database)/documents/conversations/$(cid)/messages/$(mid)).data.deleted == true));
+              || (resource.data.from == me() && getAfter(/databases/$(database)/documents/conversations/$(cid)/messages/$(mid)).data.deleted == true)
+              || getAfter(/databases/$(database)/documents/conversations/$(cid)/messages/$(mid)).data.get('once', '') == 'seen');
       }
 
       // ── Mise en relation d'un appel (l'audio et la vidéo passent en direct) ──
@@ -636,6 +744,12 @@ service cloud.firestore {
           && after.readAt[me()] == request.time;
       }
 
+      function groupPersonalizes() {
+        return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['theme', 'mute'])
+          && validTheme(request.resource.data)
+          && mutesMine();
+      }
+
       function groupRename() {
         return resource.data.admin == me()
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name'])
@@ -671,7 +785,8 @@ service cloud.firestore {
 
       allow update: if signedIn()
         && me() in resource.data.members
-        && (groupRead() || groupSend() || groupRename() || groupAdd() || groupLeave()
+        && (groupRead() || groupSend() || groupRename() || groupAdd() || groupLeave() || groupPersonalizes()
+            || (editsLast() && getAfter(/databases/$(database)/documents/groups/$(gid)/messages/$(resource.data.last.id)).data.edited == true)
             || (clearsLast() && getAfter(/databases/$(database)/documents/groups/$(gid)/messages/$(resource.data.last.id)).data.deleted == true));
 
       // Le dernier membre peut supprimer le groupe et son contenu.
@@ -688,11 +803,12 @@ service cloud.firestore {
         allow create: if signedIn()
           && validMessage(request.resource.data)
           && request.resource.data.kind != 'call'
+          && !('once' in request.resource.data)
           && (!hasMedia(request.resource.data)
               || existsAfter(/databases/$(database)/documents/groups/$(gid)/media/$(mid)))
           && groupLastAfter();
 
-        allow update: if signedIn() && me() in group().members && (erasesMine() || likesMine());
+        allow update: if signedIn() && me() in group().members && (erasesMine() || likesMine() || editsMine());
 
         allow delete: if signedIn() && group().members == [me()];
       }
