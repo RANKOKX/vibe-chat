@@ -82,7 +82,7 @@ service cloud.firestore {
     // l'app restent valides.
 
     function validMessage(d) {
-      return d.keys().hasOnly(['from', 'kind', 'text', 'w', 'h', 'likes', 'deleted', 'at', 'reply', 'dur', 'wave', 'fwd', 'once'])
+      return d.keys().hasOnly(['from', 'kind', 'text', 'w', 'h', 'likes', 'deleted', 'at', 'reply', 'dur', 'wave', 'fwd', 'once', 'size', 'n'])
         && d.keys().hasAll(['from', 'kind', 'text', 'w', 'h', 'likes', 'deleted', 'at'])
         && d.from == me()
         && d.at == request.time
@@ -94,7 +94,7 @@ service cloud.firestore {
         && d.get('dur', 0) is int && d.get('wave', '') is string
         && d.get('fwd', true) == true
         && (!('once' in d) || (d.kind == 'image' && d.once == 'new'))
-        && (validText(d) || validImage(d) || validAudio(d) || validCall(d));
+        && ((!('size' in d) && !('n' in d) && (validText(d) || validImage(d) || validAudio(d) || validCall(d))) || validFile(d));
     }
 
     function validText(d) {
@@ -127,6 +127,39 @@ service cloud.firestore {
         && d.w == 0 && d.h == 0
         && d.dur >= 0 && d.dur <= 86400000
         && d.get('wave', '') == '';
+    }
+
+    // Fichier joint : 5 Mo au plus, rangé en « n » morceaux dans chunks/. Le texte
+    // est le nom du fichier, « size » son poids en octets.
+    function validFile(d) {
+      return d.kind == 'file'
+        && d.text.size() > 0 && d.text.size() <= 120
+        && d.w == 0 && d.h == 0
+        && d.get('dur', 0) == 0 && d.get('wave', '') == ''
+        && d.size is int && d.size > 0 && d.size <= 5242880
+        && d.n is int && d.n >= 1 && d.n <= 6;
+    }
+
+    // Un morceau de fichier, envoyé avant le message qui l'annonce.
+    function validChunk(d, id) {
+      return id.matches('[A-Za-z0-9]{1,40}_[0-5]')
+        && d.keys().hasOnly(['from', 'data', 'at'])
+        && d.keys().hasAll(['from', 'data', 'at'])
+        && d.from == me()
+        && d.at == request.time
+        && d.data is bytes && d.data.size() > 0 && d.data.size() <= 900000;
+    }
+
+    // ───────────── Durée de vie des messages ─────────────
+    // « ttl » est en heures. Absent, il vaut 168 (7 jours) : il n'existe aucun
+    // réglage sans fin. Un contenu expiré peut être effacé par n'importe quel membre.
+
+    function expired(at, c) {
+      return request.time >= at + duration.value(c.get('ttl', 168), 'h');
+    }
+
+    function validTtl(d) {
+      return d.ttl in [1, 5, 10, 16, 20, 24, 168];
     }
 
     function hasMedia(d) {
@@ -163,12 +196,13 @@ service cloud.firestore {
       let after = request.resource.data;
       return before.from == me()
         && before.deleted == false
-        && after.diff(before).affectedKeys().hasOnly(['deleted', 'text', 'likes', 'w', 'h', 'reply', 'dur', 'wave'])
+        && after.diff(before).affectedKeys().hasOnly(['deleted', 'text', 'likes', 'w', 'h', 'reply', 'dur', 'wave', 'size', 'n'])
         && after.deleted == true
         && after.text == ''
         && after.likes.size() == 0
         && after.w == 0 && after.h == 0
-        && after.get('dur', 0) == 0 && after.get('wave', '') == '';
+        && after.get('dur', 0) == 0 && after.get('wave', '') == ''
+        && after.get('size', 0) == 0 && after.get('n', 0) == 0;
     }
 
     // Modification : mon texte, pendant 15 minutes, et cela se voit (« edited »).
@@ -595,18 +629,41 @@ service cloud.firestore {
         let before = resource.data;
         let after = request.resource.data;
         return after.diff(before).affectedKeys().hasOnly(['call'])
-          && after.call.keys().hasOnly(['id', 'from', 'kind', 'state', 'at'])
+          && after.call.keys().hasOnly(['id', 'from', 'kind', 'state', 'at', 'beat'])
           && after.call.id is string && after.call.id.matches('[A-Za-z0-9]{1,40}')
           && after.call.kind in ['audio', 'video']
           && ((after.call.from == me() && after.call.state == 'ringing' && after.call.at == request.time
                && areFriends(me(), otherMember(before.members)))
-              || (after.call.diff(before.call).affectedKeys().hasOnly(['state'])
-                  && after.call.state in ['active', 'ended']));
+              || (after.call.diff(before.call).affectedKeys().hasOnly(['state', 'beat'])
+                  && after.call.state in ['active', 'ended']
+                  // Un appel terminé ne reprend pas.
+                  && (before.call.state != 'ended' || after.call.state == 'ended')
+                  // « beat » : l'appel est toujours vivant (pour le reprendre ailleurs).
+                  && (after.call.get('beat', null) == before.call.get('beat', null)
+                      || after.call.beat == request.time)));
+      }
+
+      // Durée de vie des messages : réglée par l'un ou l'autre, pour les deux.
+      function setsTtl() {
+        return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['ttl'])
+          && validTtl(request.resource.data)
+          && areFriends(me(), otherMember(resource.data.members));
+      }
+
+      // Le dernier message a expiré, donc tous : l'aperçu et les compteurs se vident.
+      function isExpired() {
+        let after = request.resource.data;
+        return after.diff(resource.data).affectedKeys().hasOnly(['last', 'unread'])
+          && after.last == null
+          && resource.data.last != null
+          && expired(resource.data.last.at, resource.data)
+          && after.unread.keys().hasOnly(after.members)
+          && after.unread[after.members[0]] == 0 && after.unread[after.members[1]] == 0;
       }
 
       allow update: if isMember(cid)
         && (isRead() || isSend() || isInside() || isEphemeral() || isWiped() || isCall()
-            || isReadQuietly() || personalizes()
+            || isReadQuietly() || personalizes() || setsTtl() || isExpired()
             || (editsLast() && getAfter(/databases/$(database)/documents/conversations/$(cid)/messages/$(resource.data.last.id)).data.edited == true)
             || (clearsLast() && getAfter(/databases/$(database)/documents/conversations/$(cid)/messages/$(resource.data.last.id)).data.deleted == true));
 
@@ -625,6 +682,8 @@ service cloud.firestore {
           && validMessage(request.resource.data)
           && (!hasMedia(request.resource.data)
               || existsAfter(/databases/$(database)/documents/conversations/$(cid)/media/$(mid)))
+          && (request.resource.data.kind != 'file'
+              || exists(/databases/$(database)/documents/conversations/$(cid)/chunks/$(mid + '_' + string(request.resource.data.n - 1))))
           && isLastAfter();
 
         allow update: if isMember(cid)
@@ -632,8 +691,12 @@ service cloud.firestore {
               || opensOnce()
               || ((likesMine() || editsMine()) && areFriends(me(), otherMember(cid.split('_')))));
 
-        // Effacement complet : chat éphémère uniquement.
-        allow delete: if isMember(cid) && wipeable(get(/databases/$(database)/documents/conversations/$(cid)).data);
+        // Effacement complet : message expiré, ou chat éphémère. « null » : l'autre
+        // app vient de l'effacer.
+        allow delete: if isMember(cid)
+          && (resource == null
+              || expired(resource.data.at, get(/databases/$(database)/documents/conversations/$(cid)).data)
+              || wipeable(get(/databases/$(database)/documents/conversations/$(cid)).data));
       }
 
       // ── Images et vocaux, chargés seulement à l'affichage ──
@@ -650,9 +713,27 @@ service cloud.firestore {
         allow create: if isMember(cid) && validMedia(request.resource.data) && mediaIsNew();
 
         allow delete: if isMember(cid)
-          && (wipeable(get(/databases/$(database)/documents/conversations/$(cid)).data)
+          && (resource == null
+              || expired(resource.data.at, get(/databases/$(database)/documents/conversations/$(cid)).data)
+              || wipeable(get(/databases/$(database)/documents/conversations/$(cid)).data)
               || (resource.data.from == me() && getAfter(/databases/$(database)/documents/conversations/$(cid)/messages/$(mid)).data.deleted == true)
               || getAfter(/databases/$(database)/documents/conversations/$(cid)/messages/$(mid)).data.get('once', '') == 'seen');
+      }
+
+      // ── Fichiers joints, en morceaux ──
+      match /chunks/{id} {
+        allow get: if isMember(cid);
+
+        allow create: if isMember(cid)
+          && validChunk(request.resource.data, id)
+          && !exists(/databases/$(database)/documents/conversations/$(cid)/messages/$(id.split('_')[0]))
+          && areFriends(me(), otherMember(cid.split('_')));
+
+        allow delete: if isMember(cid)
+          && (resource == null
+              || resource.data.from == me()
+              || expired(resource.data.at, get(/databases/$(database)/documents/conversations/$(cid)).data)
+              || wipeable(get(/databases/$(database)/documents/conversations/$(cid)).data));
       }
 
       // ── Mise en relation d'un appel (l'audio et la vidéo passent en direct) ──
@@ -669,12 +750,39 @@ service cloud.firestore {
           && request.resource.data.at == request.time
           && areFriends(me(), otherMember(cid.split('_')));
 
-        allow update: if isMember(cid)
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['answer'])
-          && resource.data.from != me()
-          && resource.data.answer == ''
-          && request.resource.data.answer is string
-          && request.resource.data.answer.size() <= 60000;
+        // Première réponse à l'appel.
+        function answers() {
+          return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['answer'])
+            && resource.data.from != me()
+            && resource.data.answer == ''
+            && request.resource.data.answer is string
+            && request.resource.data.answer.size() <= 60000;
+        }
+
+        // Nouvelle liaison en cours d'appel : réseau changé, retour dans l'app, ou
+        // passage sur un autre appareil. « n » augmente de 1 à chaque fois.
+        function relinks() {
+          let link = request.resource.data.link;
+          return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['link'])
+            && link.keys().hasOnly(['n', 'by', 'dev', 'offer', 'answer', 'at'])
+            && link.by == me()
+            && link.n == resource.data.get('link', {'n': 0}).n + 1
+            && link.dev is string && link.dev.matches('[a-f0-9]{8,32}')
+            && link.offer is string && link.offer.size() > 0 && link.offer.size() <= 60000
+            && link.answer == ''
+            && link.at == request.time;
+        }
+
+        function answersLink() {
+          let link = request.resource.data.link;
+          return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['link'])
+            && link.diff(resource.data.link).affectedKeys().hasOnly(['answer'])
+            && link.by != me()
+            && resource.data.link.answer == ''
+            && link.answer is string && link.answer.size() <= 60000;
+        }
+
+        allow update: if isMember(cid) && (answers() || relinks() || answersLink());
 
         allow delete: if isMember(cid);
       }
@@ -750,6 +858,19 @@ service cloud.firestore {
           && mutesMine();
       }
 
+      function groupTtl() {
+        return resource.data.admin == me()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['ttl'])
+          && validTtl(request.resource.data);
+      }
+
+      function groupExpired() {
+        return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['last'])
+          && request.resource.data.last == null
+          && resource.data.last != null
+          && expired(resource.data.last.at, resource.data);
+      }
+
       function groupRename() {
         return resource.data.admin == me()
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name'])
@@ -786,6 +907,7 @@ service cloud.firestore {
       allow update: if signedIn()
         && me() in resource.data.members
         && (groupRead() || groupSend() || groupRename() || groupAdd() || groupLeave() || groupPersonalizes()
+            || groupTtl() || groupExpired()
             || (editsLast() && getAfter(/databases/$(database)/documents/groups/$(gid)/messages/$(resource.data.last.id)).data.edited == true)
             || (clearsLast() && getAfter(/databases/$(database)/documents/groups/$(gid)/messages/$(resource.data.last.id)).data.deleted == true));
 
@@ -806,11 +928,31 @@ service cloud.firestore {
           && !('once' in request.resource.data)
           && (!hasMedia(request.resource.data)
               || existsAfter(/databases/$(database)/documents/groups/$(gid)/media/$(mid)))
+          && (request.resource.data.kind != 'file'
+              || exists(/databases/$(database)/documents/groups/$(gid)/chunks/$(mid + '_' + string(request.resource.data.n - 1))))
           && groupLastAfter();
 
         allow update: if signedIn() && me() in group().members && (erasesMine() || likesMine() || editsMine());
 
-        allow delete: if signedIn() && group().members == [me()];
+        allow delete: if signedIn()
+          && (group().members == [me()]
+              || (me() in group().members && (resource == null || expired(resource.data.at, group()))));
+      }
+
+      match /chunks/{id} {
+        allow get: if signedIn() && me() in group().members;
+
+        allow create: if signedIn()
+          && me() in group().members
+          && validChunk(request.resource.data, id)
+          && !exists(/databases/$(database)/documents/groups/$(gid)/messages/$(id.split('_')[0]));
+
+        allow delete: if signedIn()
+          && me() in group().members
+          && (resource == null
+              || resource.data.from == me()
+              || group().members == [me()]
+              || expired(resource.data.at, group()));
       }
 
       match /media/{mid} {
@@ -825,6 +967,7 @@ service cloud.firestore {
 
         allow delete: if signedIn()
           && (group().members == [me()]
+              || (me() in group().members && (resource == null || expired(resource.data.at, group())))
               || (resource.data.from == me() && getAfter(/databases/$(database)/documents/groups/$(gid)/messages/$(mid)).data.deleted == true));
       }
 

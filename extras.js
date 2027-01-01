@@ -211,7 +211,7 @@ export function createExtras(app) {
     try {
       const snap = await app.getDocs(ref.photosOf(cid));
       photos = snap.docs.map((d) => ({ id: d.id, ...d.data() }))
-        .filter((m) => !m.deleted && !m.once)
+        .filter((m) => !m.deleted && !m.once && !app.isOver(app.millis(m.at), app.conv(cid)))
         .map((m) => ({ id: m.id, from: m.from, time: app.millis(m.at) }))
         .sort((a, b) => a.time - b.time);
     } catch (e) {

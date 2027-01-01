@@ -73,5 +73,5 @@ export {
   collection, doc, getDoc, getDocs, getDocFromCache, getDocFromServer, setDoc, updateDoc, deleteDoc,
   onSnapshot, query, where, orderBy, limit, startAfter, writeBatch, runTransaction,
   serverTimestamp, increment, deleteField, terminate, clearIndexedDbPersistence,
-  waitForPendingWrites,
+  waitForPendingWrites, Bytes,
 } from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js';

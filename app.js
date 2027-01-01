@@ -9,10 +9,10 @@ import {
   collection, doc, getDoc, getDocs, getDocFromCache, getDocFromServer, setDoc, updateDoc, deleteDoc,
   onSnapshot, query, where, orderBy, limit, startAfter, writeBatch, runTransaction,
   serverTimestamp, increment, deleteField, terminate, clearIndexedDbPersistence,
-  waitForPendingWrites,
+  waitForPendingWrites, Bytes,
 } from './firebase.js';
 
-const VERSION = '1.3.0';
+const VERSION = '1.5.0';
 
 const MAX = {
   name: 40,
@@ -25,6 +25,8 @@ const MAX = {
   voiceBytes: 640_000, // poids d'un vocal (900 000 caractères base64 dans les règles)
   group: 9, // personnes dans un groupe, moi compris (même limite dans les règles)
   photos: 10, // photos envoyées d'un coup
+  doc: 5 * 1024 * 1024, // fichier joint, en octets (même limite dans les règles)
+  docs: 5, // fichiers joints envoyés d'un coup
   pins: 3, // conversations épinglées (même limite dans les règles)
 };
 const PAGE = 40; // messages chargés à la fois
@@ -34,6 +36,10 @@ const INSIDE_FOR = 150_000; // chat éphémère : sans nouvelles depuis ce déla
 const GAP = 20 * 60_000; // écart qui fait apparaître un horodatage
 const EDIT_FOR = 15 * 60_000; // délai pour modifier un message (même limite dans les règles)
 const DAY = 86_400_000;
+const HOUR = 3_600_000;
+const LIVES = [1, 5, 10, 16, 20, 24, 168]; // durée de vie des messages, en heures : jamais sans fin (mêmes valeurs dans les règles)
+const LIFE_MAX = 168;
+const CHUNK = 900_000; // octets par morceau de fichier : un document Firestore pèse 1 Mio au plus
 const QUICK = ['❤️', '😂', '😮', '😢', '😡', '👍']; // réactions proposées d'abord
 const TABS = ['messages', 'contacts', 'profil'];
 
@@ -97,6 +103,13 @@ const ICONS = {
   once: 'M12 3.500a8.500 8.500 0 1 0 0 17 8.500 8.500 0 0 0 0-17zM10.500 9.600l1.900-1.200v7.200',
   palette: 'M12 3.500a8.500 8.500 0 0 0 0 17c1.500 0 2-1 1.600-2-.600-1.600.400-2.500 1.900-2.500H17a3.500 3.500 0 0 0 3.500-3.600C20.300 7 16.600 3.500 12 3.500zM8 11.500v.200M11 7.700v.200M15.500 8.700v.200',
   plus: 'M12 5v14M5 12h14',
+  clip: 'M19.500 11.500l-7.400 7.400a4.600 4.600 0 0 1-6.500-6.500l7.800-7.800a3.100 3.100 0 0 1 4.400 4.400l-7.700 7.700a1.500 1.500 0 0 1-2.200-2.200l6.900-6.900',
+  file: 'M13.500 3.500H7.500A2 2 0 0 0 5.500 5.500v13a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V8.500zM13.500 3.500v5h5M9 13h6M9 16.500h4',
+  shrink: 'M6 9.500l6 6 6-6',
+  flip: 'M4 9.500A2.500 2.500 0 0 1 6.500 7h1.300l1.400-2h5.600l1.400 2h1.300A2.500 2.500 0 0 1 20 9.500v7a2.500 2.500 0 0 1-2.500 2.500h-11A2.500 2.500 0 0 1 4 16.500zM15.200 12.500a3.300 3.300 0 0 0-6-1M8.800 13.500a3.300 3.300 0 0 0 6 1M9 9.700v1.900h1.900M15 16.300v-1.900h-1.900',
+  pip: 'M10.500 18.500H6A2.500 2.500 0 0 1 3.500 16V8A2.500 2.500 0 0 1 6 5.500h12A2.500 2.500 0 0 1 20.500 8v2.500M14 13.500h5.500a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1H14a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1z',
+  fit: 'M4 9V5.500A1.500 1.500 0 0 1 5.500 4H9M15 4h3.500A1.500 1.500 0 0 1 20 5.500V9M20 15v3.500a1.500 1.500 0 0 1-1.500 1.500H15M9 20H5.500A1.500 1.500 0 0 1 4 18.500V15',
+  screen: 'M5.500 5h13A1.500 1.500 0 0 1 20 6.500v8a1.500 1.500 0 0 1-1.500 1.500h-13A1.500 1.500 0 0 1 4 14.500v-8A1.500 1.500 0 0 1 5.500 5zM8.500 19.500h7M12 13.500V8M9.700 10L12 7.700l2.300 2.300',
   timer: 'M12 7a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM12 10.500V14l2.200 1.500M9.500 3h5M12 3v4',
 };
 
@@ -268,7 +281,7 @@ function toast(text, kind = '') {
   $('toasts').replaceChildren(); // une seule à la fois
   const el = h('p', { class: `toast ${kind}`, text });
   // Un <dialog> modal passe au-dessus de tout : la notification s'y accroche.
-  const dialogs = document.querySelectorAll('dialog[open]');
+  const dialogs = document.querySelectorAll('dialog[open]:not(.mini)');
   const host = dialogs.length ? dialogs[dialogs.length - 1] : document.body;
   host.append($('toasts'));
   $('toasts').append(el);
@@ -358,7 +371,7 @@ async function copyText(text, done) {
   } catch {
     const area = h('textarea', { class: 'offscreen', readonly: true });
     area.value = text;
-    const host = document.querySelector('dialog[open]') || document.body;
+    const host = document.querySelector('dialog[open]:not(.mini)') || document.body;
     host.append(area);
     area.select();
     const ok = document.execCommand('copy');
@@ -817,6 +830,7 @@ const ref = {
   message: (cid, mid) => doc(db, ...root(cid), 'messages', mid),
   photosOf: (cid) => query(collection(db, ...root(cid), 'messages'), where('kind', '==', 'image'), limit(300)),
   media: (cid, mid) => doc(db, ...root(cid), 'media', mid),
+  chunk: (cid, mid, i) => doc(db, ...root(cid), 'chunks', `${mid}_${i}`),
   typing: (cid, uid) => doc(db, ...root(cid), 'typing', uid),
   typers: (cid) => collection(db, ...root(cid), 'typing'),
   call: (cid, id) => doc(db, ...root(cid), 'calls', id),
@@ -939,6 +953,9 @@ function openSession(user) {
     oldRules: false, // vrai si les règles Firestore publiées sont d'une version précédente
   };
 
+  lives.clear();
+  clearUploads();
+
   const failed = (e) => toast(explain(e), 'error');
 
   watchBar(S.uid, (state) => { if (state) expel(); });
@@ -963,6 +980,7 @@ function openSession(user) {
     // Quelqu'un n'est plus mon ami : il ne doit plus connaître mon adresse de notification.
     if (push && [...before.keys()].some((f) => !S.friends.has(f))) push.renew();
     S.ready.friends = true;
+    if (calls) calls.sync(S.pairs); // arrivés après les conversations : un appel peut déjà sonner
     syncPeople();
     syncTyping();
     render();
@@ -982,6 +1000,7 @@ function openSession(user) {
     markRead();
     stayInside();
     sweepEphemeral();
+    sweepExpired();
     if (calls) calls.sync(S.pairs);
     if (push && S.ready.convs) push.watch(S.convs);
     render();
@@ -1036,10 +1055,12 @@ function readConv(d) {
     unread: c.unread[S.uid] || 0,
     otherUnread: c.unread[other] || 0,
     seenByOther: millis(c.readAt[other]),
-    sortAt: last ? last.at : Math.max(millis(c.createdAt), c.eph ? millis(c.readAt[S.uid]) : 0),
+    // Conversation vidée : elle garde à peu près sa place dans la liste.
+    sortAt: last ? last.at : Math.max(millis(c.createdAt), millis(c.readAt[S.uid])),
+    ttl: c.ttl || LIFE_MAX,
     eph: c.eph?.on ? { by: c.eph.by, at: millis(c.eph.at) } : null,
     inside: Object.fromEntries(Object.entries(c.inside || {}).map(([u, t]) => [u, millis(t)])),
-    call: c.call ? { ...c.call, at: millis(c.call.at) } : null,
+    call: c.call ? { ...c.call, at: millis(c.call.at), beat: millis(c.call.beat) } : null,
     theme: c.theme || '',
     nick: c.nick || {},
     mute: c.mute || {},
@@ -1062,6 +1083,7 @@ function readGroup(d) {
     last,
     readAt,
     unread: last && last.from !== S.uid && last.at > (readAt[S.uid] || 0) ? 1 : 0,
+    ttl: g.ttl || LIFE_MAX,
     theme: g.theme || '',
     nick: {},
     mute: g.mute || {},
@@ -1302,6 +1324,8 @@ window.addEventListener('online', () => {
 setInterval(() => {
   if (!S || document.visibilityState !== 'visible') return;
   sweepEphemeral();
+  sweepExpired();
+  if (calls) calls.sync(S.pairs); // un appel en cours ailleurs peut s'être éteint
   render();
 }, 30_000);
 
@@ -1366,6 +1390,8 @@ let drawFailed = false;
 
 function draw() {
   renderTabs();
+  const going = S.pairs.get($('call-bar').dataset.cid);
+  if (going) $('call-bar-text').textContent = `Appel en cours avec ${titleOf(going)}`;
   if (S.tab === 'messages') renderConversations();
   if (S.tab === 'contacts') renderContacts();
   if (S.tab === 'profil') renderProfile();
@@ -1511,11 +1537,8 @@ function convAvatar(c, size, opts) {
 const convAvatarSig = (c, dot) => (c.group ? c.members.slice(0, 3).map((u) => avatarSig(u)).join('+') : avatarSig(c.other, dot));
 
 function previewOf(c) {
-  if (!c.last) {
-    if (c.group) return 'Nouveau groupe : écris le premier message';
-    return c.eph ? 'Chat éphémère : aucun message' : 'Nouveau contact : écris le premier message';
-  }
-  const text = { image: 'Photo', audio: 'Message vocal', deleted: 'Message supprimé' }[c.last.kind] || c.last.text;
+  if (!c.last || isOver(c.last.at, c)) return c.eph ? 'Chat éphémère : aucun message' : 'Aucun message : écris le premier';
+  const text = { image: 'Photo', audio: 'Message vocal', file: `Fichier : ${c.last.text}`, deleted: 'Message supprimé' }[c.last.kind] || c.last.text;
   if (c.last.from === S.uid) return `Toi : ${text}`;
   return c.group ? `${firstName(c.last.from)} : ${text}` : text;
 }
@@ -2134,7 +2157,7 @@ function openSettings() {
     const wanted = box.checked;
     if (wanted && !await ask({
       title: 'Activer le chat éphémère ?',
-      text: 'Dès que vous aurez tous les deux lu puis quitté la conversation, tous les messages, photos et vocaux seront supprimés pour vous deux, y compris ceux déjà envoyés. C\'est définitif.',
+      text: 'Dès que vous aurez tous les deux lu puis quitté la conversation, tous les messages, photos, vocaux et fichiers seront supprimés pour vous deux, y compris ceux déjà envoyés. C\'est définitif.',
       ok: 'Activer',
       danger: true,
     })) { box.checked = false; return; }
@@ -2155,12 +2178,110 @@ function openSettings() {
       S.friends.has(other) && h('p', { class: 'fine', text: presenceLabel(other) }),
       bio && h('p', { text: bio })),
     ...settingsTools(cid, s).filter(Boolean),
+    lifeSetting(cid, S.friends.has(other)),
     h('label', { class: 'switch', for: 'f-eph' },
       h('span', {},
         h('strong', { text: 'Chat éphémère' }),
         h('span', { class: 'fine', text: 'Tout s\'efface quand vous avez tous les deux quitté la conversation. Un message pas encore lu est gardé jusqu\'à sa lecture.' })),
       box),
     h('div', { class: 'stack' }, personActions(other, s)));
+}
+
+// ── Durée de vie des messages ──
+// Chaque conversation a la sienne, de 1 heure à 7 jours, jamais sans fin. Un message
+// expiré disparaît aussitôt de l'écran. Le plan gratuit n'a pas de serveur : c'est la
+// première app ouverte par un membre qui l'efface vraiment de la base.
+
+const lifeLabel = (hours) => (hours === LIFE_MAX ? '7 jours' : `${hours} h`);
+
+/** Un contenu daté de « at » a-t-il dépassé la durée de vie de la conversation ? */
+const isOver = (at, c) => at > 0 && serverNow() >= at + (c?.ttl || LIFE_MAX) * HOUR;
+
+/** Curseur à crans : enregistré quand on le relâche. */
+function lifeSetting(cid, allowed) {
+  const now = () => S.convs.get(cid)?.ttl || LIFE_MAX;
+  const range = h('input', { type: 'range', id: 'f-life', min: 0, max: LIVES.length - 1, step: 1, disabled: !allowed });
+  const value = h('output', { for: 'f-life' });
+  const show = () => {
+    const label = lifeLabel(LIVES[range.value]);
+    value.textContent = label;
+    range.setAttribute('aria-valuetext', label);
+  };
+  const reset = () => { range.value = String(Math.max(0, LIVES.indexOf(now()))); show(); };
+  reset();
+  range.addEventListener('input', show);
+  range.addEventListener('change', async () => {
+    const wanted = LIVES[range.value];
+    if (wanted === now()) return;
+    if (wanted < now() && !await ask({
+      title: `Garder les messages ${lifeLabel(wanted)} ?`,
+      text: `Tout ce qui a plus de ${lifeLabel(wanted)} dans cette conversation sera supprimé maintenant, pour tout le monde : messages, photos, vocaux et fichiers, même non lus. C'est définitif.`,
+      ok: 'Supprimer et appliquer',
+      danger: true,
+    })) { reset(); return; }
+    const ok = await busy(range, async () => {
+      requireOnline();
+      await newRules(updateDoc(ref.conv(cid), { ttl: wanted }));
+    });
+    if (ok) toast(`Les messages sont gardés ${lifeLabel(wanted)}`);
+    else reset();
+  });
+  return h('div', { class: 'life' },
+    h('div', { class: 'life-head' }, h('label', { for: 'f-life', text: 'Durée de vie des messages' }), value),
+    range,
+    h('div', { class: 'life-steps', 'aria-hidden': 'true' }, LIVES.map((x) => h('span', { text: x === LIFE_MAX ? '7 j' : `${x} h` }))),
+    h('p', { class: 'fine', text: `${allowed ? '' : isGroup(cid) ? 'Seul l\'administrateur du groupe peut la changer. ' : ''}Passé ce délai, messages, photos, vocaux et fichiers sont supprimés pour tout le monde, même non lus. 7 jours au maximum.` }));
+}
+
+const lives = new Map(); // cid → { ttl, next } : prochain message à expirer
+let expiring = false;
+
+async function sweepExpired() {
+  if (!S || expiring || !navigator.onLine) return;
+  expiring = true;
+  const session = sessionId;
+  try {
+    for (const { cid } of [...S.convs.values()]) {
+      const c = S?.convs.get(cid);
+      if (!c || session !== sessionId) return;
+      const known = lives.get(cid);
+      if (known?.ttl === c.ttl) {
+        if (known.next === Infinity && c.last) known.next = c.last.at + c.ttl * HOUR;
+        if (serverNow() < known.next) continue;
+      }
+      try {
+        lives.set(cid, { ttl: c.ttl, next: await eraseExpired(c) });
+      } catch (e) {
+        console.warn('Messages expirés non effacés :', e.code || e);
+        lives.set(cid, { ttl: c.ttl, next: serverNow() + 300_000 }); // réessayé dans 5 minutes
+      }
+    }
+  } finally {
+    expiring = false;
+  }
+}
+
+/** Efface tout ce qui a expiré, et renvoie l'heure de la prochaine expiration. */
+async function eraseExpired(c) {
+  const { cid } = c;
+  const life = c.ttl * HOUR;
+  const read = async (...rules) => {
+    const snap = await getDocs(query(ref.messages(cid), ...rules));
+    if (snap.metadata.fromCache) throw new UserError('hors connexion');
+    return snap.docs;
+  };
+  for (;;) {
+    const docs = await read(where('at', '<=', new Date(serverNow() - life - 1000)), orderBy('at'), limit(100));
+    if (!docs.length) break;
+    await eraseDocs(cid, docs);
+  }
+  await runTransaction(db, async (tx) => {
+    const now = (await tx.get(ref.conv(cid))).data();
+    if (!now?.last || millis(now.last.at) + (now.ttl || LIFE_MAX) * HOUR > serverNow() - 1000) return;
+    tx.update(ref.conv(cid), c.group ? { last: null } : { last: null, unread: Object.fromEntries(now.members.map((u) => [u, 0])) });
+  });
+  const [oldest] = await read(orderBy('at'), limit(1));
+  return oldest ? millis(oldest.data().at) + life + 1000 : Infinity;
 }
 
 // ── Chat éphémère ──
@@ -2217,12 +2338,24 @@ async function wipeConversation(cid) {
   }
 }
 
-/** Supprime messages, photos et vocaux, par petits lots (limites des règles Firestore). */
+/** Supprime messages, photos, vocaux et fichiers, par petits lots (limites des règles Firestore). */
 async function wipeMessages(cid) {
   for (;;) {
     const snap = await getDocs(query(ref.messages(cid), limit(200)));
     if (!snap.docs.length) return;
-    const targets = snap.docs.flatMap((d) => (hasMedia(d.data()) ? [ref.media(cid, d.id), ref.message(cid, d.id)] : [ref.message(cid, d.id)]));
+    await eraseDocs(cid, snap.docs);
+  }
+}
+
+/** Images, vocaux et morceaux de fichier d'un message. */
+function mediaOf(cid, id, m) {
+  if (hasMedia(m)) return [ref.media(cid, id)];
+  return m.kind === 'file' && !m.deleted ? Array.from({ length: m.n || 0 }, (_, i) => ref.chunk(cid, id, i)) : [];
+}
+
+async function eraseDocs(cid, docs) {
+  // Le contenu d'abord, le message ensuite : rien ne reste orphelin si l'app se ferme.
+  for (const targets of [docs.flatMap((d) => mediaOf(cid, d.id, d.data())), docs.map((d) => ref.message(cid, d.id))]) {
     const lots = [];
     for (let i = 0; i < targets.length; i += 5) lots.push(targets.slice(i, i + 5));
     for (let i = 0; i < lots.length; i += 6) {
@@ -2332,6 +2465,7 @@ function openGroupSettings(cid) {
     admin
       ? h('div', { class: 'form' }, h('label', { for: 'f-gname', text: 'Nom du groupe' }), nameBox, h('button', { class: 'btn wide', type: 'button', text: 'Renommer', onclick: rename }))
       : h('p', { class: 'person-name', text: g.name }),
+    lifeSetting(cid, admin),
     h('h3', { text: `${g.members.length} ${plural(g.members.length, 'membre', 'membres')}` }),
     h('div', { class: 'list' }, g.members.map((uid) => h('div', { class: 'row-wrap' },
       h('button', { class: 'row', type: 'button', disabled: uid === S.uid, onclick: () => { s.close(); openPerson(uid); } },
@@ -2605,6 +2739,8 @@ function readMessage(d) {
     reply: raw.reply || '',
     dur: raw.dur || 0,
     wave: raw.wave || '',
+    size: raw.size || 0,
+    n: raw.n || 0,
     pending: raw.at === null, // pas encore daté par le serveur
     time: millis(d.data({ serverTimestamps: 'estimate' }).at),
   };
@@ -2671,6 +2807,7 @@ function onInput({ silent = false } = {}) {
   $('btn-send').disabled = !filled;
   $('btn-send').hidden = !filled;
   $('btn-mic').hidden = filled || Boolean(chat?.edit);
+  $('btn-file').hidden = filled || Boolean(chat?.edit);
   $('btn-heart').hidden = filled || Boolean(chat?.edit);
   const left = MAX.text - input.value.length;
   $('counter').hidden = left > 200;
@@ -2683,8 +2820,7 @@ function onInput({ silent = false } = {}) {
 // ── Envoi ──
 
 /** Écrit le message et l'aperçu de la conversation d'un seul bloc. */
-function commitMessage(cid, message, preview, media, mime) {
-  const mref = doc(ref.messages(cid));
+function commitMessage(cid, message, preview, media, mime, mref = doc(ref.messages(cid))) {
   const batch = writeBatch(db);
   batch.set(mref, { from: S.uid, text: '', w: 0, h: 0, ...message, likes: {}, deleted: false, at: serverTimestamp() });
   if (media) {
@@ -2708,7 +2844,7 @@ function notify(cid, message, ringing = false) {
   if (!conv || (message.kind === 'call' && message.dur)) return;
   const call = message.text === 'video' ? 'Appel vidéo' : 'Appel audio';
   const what = {
-    text: 'Nouveau message', image: 'Nouvelle photo', audio: 'Nouveau message vocal', call: `${call} ${ringing ? 'entrant' : 'manqué'}`,
+    text: 'Nouveau message', image: 'Nouvelle photo', audio: 'Nouveau message vocal', file: 'Nouveau fichier', call: `${call} ${ringing ? 'entrant' : 'manqué'}`,
   }[message.kind];
   const me = nameOf(S.uid);
   push.send({
@@ -2792,6 +2928,11 @@ function sendEdit(text) {
 
 async function forward(cid, m, targets) {
   requireOnline();
+  if (m.kind === 'file') {
+    const blob = new Blob(await loadFile(cid, m));
+    for (const to of targets) await sendFile(to, blob, m.text, { fwd: true });
+    return;
+  }
   let media = null;
   if (hasMedia(m)) {
     const snap = await getDoc(ref.media(cid, m.id));
@@ -2832,6 +2973,169 @@ function sendText() {
   S.drafts.delete(cid);
   stopTyping();
   onInput({ silent: true });
+}
+
+// ── Fichiers joints (5 Mo au plus) ──
+// Un document Firestore pèse 1 Mio au plus : le fichier part en morceaux, puis le
+// message qui l'annonce. S'il n'y a pas de message, personne ne voit les morceaux.
+
+const sizeLabel = (bytes) => (bytes >= 1_048_576
+  ? `${(bytes / 1_048_576).toFixed(1).replace('.', ',')} Mo`
+  : `${Math.max(1, Math.round(bytes / 1024))} Ko`);
+
+/** Nom affichable : sans caractère caché qui ferait passer un fichier pour un autre. */
+function cleanName(name) {
+  const safe = String(name || '').replace(/[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069/\\]/g, '').trim() || 'fichier';
+  if (safe.length <= 100) return safe;
+  const ext = /\.[^.]{1,10}$/.exec(safe)?.[0] || '';
+  return [...safe].slice(0, 95 - ext.length).join('') + ext;
+}
+
+const UPLOADS = 'vibechat-uploads';
+const readUploads = () => { try { return JSON.parse(localStorage.getItem(UPLOADS) || '[]'); } catch { return []; } };
+const keepUploads = (list) => { try { localStorage.setItem(UPLOADS, JSON.stringify(list.slice(-20))); } catch { /* stockage bloqué */ } };
+
+/** Envoi coupé net la dernière fois : ses morceaux sont retirés de la base. */
+async function clearUploads() {
+  const { uid } = S;
+  for (const u of readUploads()) {
+    if (u.uid !== uid || Date.now() - u.at < 600_000) continue;
+    try {
+      const sent = await getDocFromServer(ref.message(u.cid, u.id));
+      if (!sent.exists()) await dropChunks(u.cid, u.id, u.n);
+      keepUploads(readUploads().filter((x) => x.id !== u.id));
+    } catch (e) { console.warn('Envoi interrompu non nettoyé :', e.code || e); }
+  }
+}
+
+const dropChunks = (cid, id, n) => Promise.all(Array.from({ length: n }, (_, i) => deleteDoc(ref.chunk(cid, id, i))));
+
+let upload = null; // { cid, name, done, stopped }
+
+function paintUpload() {
+  const here = Boolean(upload && chat?.cid === upload.cid);
+  $('upload-bar').hidden = !here;
+  if (!here) return;
+  $('upload-text').textContent = `Envoi de ${upload.name}`;
+  $('upload-progress').value = upload.done;
+}
+
+async function sendFile(cid, blob, name, extra = {}) {
+  const mref = doc(ref.messages(cid));
+  const n = Math.ceil(blob.size / CHUNK);
+  const job = upload;
+  keepUploads([...readUploads(), { uid: S.uid, cid, id: mref.id, n, at: Date.now() }]);
+  try {
+    for (let i = 0; i < n; i += 1) {
+      if (job?.stopped) throw new UserError('Envoi annulé.');
+      const bytes = new Uint8Array(await blob.slice(i * CHUNK, (i + 1) * CHUNK).arrayBuffer());
+      await newRules(setDoc(ref.chunk(cid, mref.id, i), { from: S.uid, data: Bytes.fromUint8Array(bytes), at: serverTimestamp() }));
+      if (job) { job.done = (i + 1) / n; paintUpload(); }
+    }
+    if (job?.stopped) throw new UserError('Envoi annulé.');
+    await newRules(commitMessage(cid, { kind: 'file', text: name, size: blob.size, n, ...extra }, name, null, null, mref));
+  } catch (e) {
+    await dropChunks(cid, mref.id, n).catch((x) => console.warn('Morceaux non retirés :', x.code || x));
+    throw e;
+  } finally {
+    keepUploads(readUploads().filter((x) => x.id !== mref.id));
+  }
+}
+
+/** Fichiers choisis, collés ou déposés : on vérifie, on confirme, on envoie. */
+function pickFiles(files) {
+  if (!chat || !files.length) return;
+  if (!canWrite()) { toast(CLOSED, 'error'); return; }
+  if (upload) { toast('Un envoi est déjà en cours. Attends qu\'il se termine.', 'error'); return; }
+  const { cid } = chat;
+  const good = files.filter((f) => f.size > 0 && f.size <= MAX.doc).slice(0, MAX.docs);
+  const bad = files.filter((f) => f.size > MAX.doc);
+  if (!good.length) {
+    toast(bad.length ? `« ${cleanName(bad[0].name)} » pèse ${sizeLabel(bad[0].size)}. La limite est de 5 Mo par fichier.` : 'Ce fichier est vide, ou c\'est un dossier.', 'error');
+    return;
+  }
+  const s = sheet(good.length > 1 ? 'Envoyer ces fichiers ?' : 'Envoyer ce fichier ?');
+  const send = async () => {
+    s.close();
+    for (const [i, file] of good.entries()) {
+      const name = cleanName(file.name);
+      const job = { cid, name, done: 0, stopped: false };
+      upload = job;
+      paintUpload();
+      try {
+        requireOnline();
+        await sendFile(cid, file, name, i === 0 && chat?.cid === cid ? takeReply() : {});
+      } catch (e) {
+        if (!(e instanceof UserError)) console.error(e);
+        toast(job.stopped ? 'Envoi annulé' : `« ${name} » n'est pas parti. ${explain(e)}`, job.stopped ? '' : 'error');
+        break;
+      } finally {
+        upload = null;
+        paintUpload();
+      }
+    }
+  };
+  s.body.append(
+    h('div', { class: 'files' }, good.map((f) => h('div', { class: 'file' }, h('span', { class: 'file-type' }, icon('file')), h('span', {}, h('b', { text: cleanName(f.name) }), h('span', { class: 'fine', text: sizeLabel(f.size) }))))),
+    bad.length ? h('p', { class: 'notice error', text: `${bad.length > 1 ? `${bad.length} fichiers dépassent` : `« ${cleanName(bad[0].name)} » dépasse`} 5 Mo et ne ${bad.length > 1 ? 'partiront' : 'partira'} pas.` }) : '',
+    h('p', { class: 'fine', text: `5 Mo au plus par fichier. Supprimé au bout de ${lifeLabel(S.convs.get(cid)?.ttl || LIFE_MAX)}, comme les messages.` }),
+    h('div', { class: 'stack' },
+      h('button', { class: 'btn primary wide', type: 'button', text: good.length > 1 ? `Envoyer ${good.length} fichiers` : 'Envoyer', onclick: send }),
+      h('button', { class: 'btn wide', type: 'button', text: 'Annuler', onclick: s.close })));
+}
+
+/** Rassemble les morceaux d'un fichier reçu. */
+async function loadFile(cid, m, onProgress) {
+  const parts = [];
+  for (let i = 0; i < m.n; i += 1) {
+    let snap = await getDocFromCache(ref.chunk(cid, m.id, i)).catch(() => null);
+    if (!snap?.exists()) snap = await getDoc(ref.chunk(cid, m.id, i));
+    if (!snap.exists()) throw new UserError('Ce fichier n\'est plus disponible.');
+    parts.push(snap.data().data.toUint8Array());
+    if (onProgress) onProgress((i + 1) / m.n);
+  }
+  return parts;
+}
+
+function openFile(id) {
+  const m = chat?.msgs.get(id);
+  if (!m || m.kind !== 'file' || m.deleted) return;
+  const { cid } = chat;
+  let url = '';
+  const s = sheet('Fichier', { onClose: () => { if (url) setTimeout(() => URL.revokeObjectURL(url), 60_000); } });
+  const bar = h('progress', { max: 1, value: 0, 'aria-label': 'Téléchargement' });
+  const actions = h('div', { class: 'stack' }, bar);
+  s.body.append(
+    h('div', { class: 'file big' }, h('span', { class: 'file-type' }, icon('file')), h('span', {}, h('b', { text: cleanName(m.text) }), h('span', { class: 'fine', text: sizeLabel(m.size) }))),
+    actions,
+    h('p', { class: 'fine', text: 'N\'ouvre que les fichiers que tu attendais.' }));
+  loadFile(cid, m, (x) => { bar.value = x; }).then((parts) => {
+    const name = cleanName(m.text);
+    const pdf = /\.pdf$/i.test(name);
+    // Jamais un type que le navigateur exécuterait sur le site (HTML, SVG).
+    const type = pdf ? 'application/pdf' : 'application/octet-stream';
+    const blob = new Blob(parts, { type });
+    url = URL.createObjectURL(blob);
+    const shared = new File([blob], name, { type });
+    const canShare = isIos && navigator.canShare?.({ files: [shared] });
+    actions.replaceChildren(...[
+      canShare && h('button', { class: 'btn primary wide', type: 'button', text: 'Enregistrer ou ouvrir dans une app', onclick: () => navigator.share({ files: [shared] }).catch((e) => { if (e.name !== 'AbortError') toast('Le partage a échoué. Essaie « Télécharger ».', 'error'); }) }),
+      h('a', { class: `btn wide${canShare ? '' : ' primary'}`, href: url, download: name, text: 'Télécharger' }),
+      pdf && !isIos && h('a', { class: 'btn wide', href: url, target: '_blank', rel: 'noopener', text: 'Ouvrir le PDF' }),
+    ].filter(Boolean));
+  }).catch((e) => {
+    if (!(e instanceof UserError)) console.error(e);
+    actions.replaceChildren(h('p', { class: 'notice error', text: explain(e) }));
+  });
+}
+
+/** Ce qu'on dépose ou colle : les photos en photos, le reste en fichiers. */
+function takeFiles(files) {
+  const images = files.filter((f) => f.type.startsWith('image/'));
+  const others = files.filter((f) => !f.type.startsWith('image/'));
+  if (others.length) pickFiles(others);
+  else pickImages(images);
+  if (others.length && images.length) toast('Envoie d\'abord les fichiers, puis dépose les photos.');
 }
 
 async function pickImages(files) {
@@ -2904,6 +3208,7 @@ function excerptOf(m) {
   if (m.kind === 'image') return 'Photo';
   if (m.kind === 'audio') return `Message vocal (${durationLabel(m.dur)})`;
   if (m.kind === 'call') return callLabel(m);
+  if (m.kind === 'file') return `Fichier : ${cleanName(m.text)}`;
   return m.text.replace(/\s+/g, ' ').slice(0, 140);
 }
 
@@ -2930,7 +3235,7 @@ function quotedMessage(id) {
   const current = chat;
   current.quoted.set(id, false); // demande en cours
   getDoc(ref.message(current.cid, id))
-    .then((d) => { current.quoted.set(id, d.exists() ? readMessage(d) : null); })
+    .then((d) => { const m = d.exists() ? readMessage(d) : null; current.quoted.set(id, m && !isOver(m.time, S?.convs.get(current.cid)) ? m : null); })
     .catch((e) => { console.warn('Message cité illisible :', e.code || e); current.quoted.set(id, null); })
     .finally(() => { if (chat === current) render(); });
   return false;
@@ -3270,8 +3575,9 @@ async function deleteMessage(cid, id) {
     if ('reply' in old) gone.reply = '';
     if ('dur' in old) gone.dur = 0;
     if ('wave' in old) gone.wave = '';
+    if ('size' in old) { gone.size = 0; gone.n = 0; }
     tx.update(ref.message(cid, id), gone);
-    if (hasMedia(old)) tx.delete(ref.media(cid, id));
+    for (const part of mediaOf(cid, id, old)) tx.delete(part);
     if (conv.data().last?.id === id) tx.update(ref.conv(cid), { 'last.kind': 'deleted', 'last.text': '' });
   });
 }
@@ -3310,6 +3616,7 @@ function openMessageMenu(id) {
       extras && !m.pending && !m.once && m.kind !== 'call' && menuRow('forward', 'Transférer', then(() => extras.openForward(cid, m))),
       m.kind === 'text' && menuRow('copy', 'Copier le texte', then(() => copyText(m.text, 'Message copié'))),
       usable && canEdit(m) && menuRow('pencil', 'Modifier', then(() => startEdit(id))),
+      m.kind === 'file' && !m.pending && menuRow('save', 'Enregistrer le fichier', then(() => openFile(id))),
       m.kind === 'image' && (!m.once || (m.once === 'new' && m.from !== S.uid)) && menuRow('image', 'Voir la photo', then(() => openViewer(id))),
       m.from === S.uid && !m.pending && menuRow('trash', 'Supprimer pour tout le monde', then(erase), { danger: true })));
   el.append(stack);
@@ -3441,7 +3748,12 @@ function renderChat() {
   if ($('chat-status').textContent !== status) $('chat-status').textContent = status;
   $('chat-status').classList.toggle('on', friend && (typing || (!group && isOnline(other))));
   for (const id of ['btn-call', 'btn-video']) $(id).hidden = group || !friend || !calls;
-  $('eph-bar').hidden = !conv?.eph;
+  const short = conv && conv.ttl < LIFE_MAX;
+  $('eph-bar').hidden = !conv?.eph && !short;
+  $('eph-text').textContent = conv?.eph
+    ? 'Chat éphémère : tout s\'efface quand vous êtes partis tous les deux.'
+    : `Les messages s'effacent au bout de ${lifeLabel(conv?.ttl || LIFE_MAX)}.`;
+  paintUpload();
 
   const closed = group ? S.ready.convs && !conv && chat.wasIn : S.ready.friends && !friend;
   $('chat-closed').hidden = !closed;
@@ -3463,7 +3775,8 @@ function renderChat() {
 
 function sortedMessages() {
   // Les messages en cours d'envoi restent en bas, même si l'horloge retarde.
-  return [...chat.msgs.values()].sort((a, b) => (Number(a.pending) - Number(b.pending)) || (a.time - b.time) || (a.id < b.id ? -1 : 1));
+  const conv = S.convs.get(chat.cid);
+  return [...chat.msgs.values()].filter((m) => m.pending || !isOver(m.time, conv)).sort((a, b) => (Number(a.pending) - Number(b.pending)) || (a.time - b.time) || (a.id < b.id ? -1 : 1));
 }
 
 function renderMessages() {
@@ -3479,13 +3792,14 @@ function renderMessages() {
     const empty = list.length === 0;
     items.push({
       key: '~intro',
-      sig: `${conv ? convAvatarSig(conv) : avatarSig(chat.other)}|${conv?.name}|${since}|${empty}`,
+      sig: `${conv ? convAvatarSig(conv) : avatarSig(chat.other)}|${conv?.name}|${since}|${empty}|${conv?.ttl}`,
       make: () => h('div', { class: 'intro' },
         conv ? convAvatar(conv, 'xl') : !chat.group && avatar(chat.other, 'xl'),
         h('p', { class: 'person-name', text: conv ? titleOf(conv) : nameOf(chat.other) }),
         since > 0 && h('p', { class: 'fine', text: `Amis depuis le ${fDateYear.format(since)}` }),
         conv?.group && h('p', { class: 'fine', text: conv.members.map((u) => (u === S.uid ? 'Toi' : firstName(u))).join(', ') }),
-        empty && canWrite() && h('p', { text: 'Écris le premier message.' })),
+        h('p', { class: 'fine', text: `Les messages sont gardés ${lifeLabel(conv?.ttl || LIFE_MAX)}.` }),
+        empty && canWrite() && h('p', { text: 'Écris un message.' })),
     });
   } else {
     items.push({ key: '~more', sig: '', make: () => h('p', { class: 'loading', text: 'Messages plus anciens…' }) });
@@ -3595,7 +3909,12 @@ function messageEl(m) {
     if (!mediaCache.has(m.id)) mediaWatcher.observe(voice);
     bubble = h('div', { class: 'bubble' }, voice);
   } else if (m.kind === 'call') {
-    bubble = h('div', { class: 'bubble call-log' }, icon(m.text === 'video' ? 'video' : 'phone'), callLabel(m));
+    bubble = h('div', { class: 'bubble call-log' }, icon(m.text === 'video' ? 'video' : 'phone'), h('span', {}, callLabel(m), h('button', { class: 'again', type: 'button', text: 'Rappeler' })));
+  } else if (m.kind === 'file') {
+    const name = cleanName(m.text);
+    const ext = /\.([a-z0-9]{1,5})$/i.exec(name)?.[1].toUpperCase();
+    bubble = h('div', { class: 'bubble' }, h('button', { class: 'file', type: 'button', 'aria-label': `Ouvrir le fichier ${name}` },
+      h('span', { class: 'file-type' }, ext || icon('file')), h('span', {}, h('b', { text: name }), h('span', { text: sizeLabel(m.size) }))));
   } else {
     bubble = h('div', { class: `bubble${isJumbo(m.text) ? ' jumbo' : ''}` }, ...withLinks(m.text));
   }
@@ -3769,6 +4088,8 @@ function setupGestures() {
     if (e.target.closest('.msg-more')) openMessageMenu(id);
     else if (e.target.closest('.likes')) openReactions(id);
     else if (e.target.closest('.quote')) jumpTo(chat.msgs.get(id)?.reply);
+    else if (e.target.closest('.file')) openFile(id);
+    else if (e.target.closest('.again')) startCall(chat.msgs.get(id)?.text === 'video' ? 'video' : 'audio');
     else if (e.target.closest('.voice .speed')) changeSpeed();
     else if (e.target.closest('.voice button')) toggleVoice(id);
   });
@@ -3959,6 +4280,8 @@ function setupStaticUi() {
   $('chat-back').append(icon('back'));
   $('chat-info').append(icon('dots'));
   $('btn-image').append(icon('camera'));
+  $('btn-file').append(icon('clip'));
+  $('upload-stop').append(icon('close'));
   $('btn-heart').append(icon('heart'));
   $('btn-emoji').append(icon('smile'));
   for (const [id, name] of [['chat-search-close', 'close'], ['chat-search-up', 'back'], ['chat-search-down', 'back']]) $(id).append(icon(name));
@@ -4003,12 +4326,18 @@ function setupStaticUi() {
     e.target.value = '';
     if (files.length && S) pickImages(files);
   });
-  // Coller ou déposer une photo.
+  $('file-doc').addEventListener('change', (e) => {
+    const files = [...e.target.files];
+    e.target.value = '';
+    if (files.length && S) pickFiles(files);
+  });
+  // Coller ou déposer des photos et des fichiers.
   $('input').addEventListener('paste', (e) => {
-    const files = [...(e.clipboardData?.files || [])].filter((f) => f.type.startsWith('image/'));
-    if (!files.length) return;
+    const files = [...(e.clipboardData?.files || [])];
+    // Un texte copié depuis Word arrive aussi en image : le texte passe avant.
+    if (!files.length || e.clipboardData.getData('text/plain')) return;
     e.preventDefault();
-    pickImages(files);
+    takeFiles(files);
   });
   const carries = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
   $('chat-box').addEventListener('dragover', (e) => { if (carries(e) && canWrite()) { e.preventDefault(); $('chat-box').classList.add('drop'); } });
@@ -4017,8 +4346,11 @@ function setupStaticUi() {
     if (!carries(e)) return;
     e.preventDefault();
     $('chat-box').classList.remove('drop');
-    pickImages([...e.dataTransfer.files].filter((f) => f.type.startsWith('image/')));
+    if (!canWrite()) { toast(CLOSED, 'error'); return; }
+    takeFiles([...e.dataTransfer.files]);
   });
+  // Lâché à côté : le navigateur ne doit pas quitter l'app pour ouvrir le fichier.
+  for (const type of ['dragover', 'drop']) window.addEventListener(type, (e) => { if (carries(e)) e.preventDefault(); });
 
   $('chat-back').addEventListener('click', leaveChat);
   $('chat-who').addEventListener('click', openSettings);
@@ -4049,6 +4381,9 @@ function setupStaticUi() {
   $('btn-call').addEventListener('click', () => startCall('audio'));
   $('btn-video').addEventListener('click', () => startCall('video'));
   $('btn-image').addEventListener('click', () => $('file-image').click());
+  $('btn-file').addEventListener('click', () => $('file-doc').click());
+  $('upload-stop').addEventListener('click', () => { if (upload) upload.stopped = true; });
+  $('call-bar').addEventListener('click', () => { if (calls) calls.takeOver(); });
   $('composer').addEventListener('submit', (e) => { e.preventDefault(); sendText(); });
   // Garder le clavier ouvert quand on touche le bouton d'envoi.
   $('btn-send').addEventListener('pointerdown', (e) => e.preventDefault());
@@ -4085,11 +4420,17 @@ function loadCalls() {
   if (!window.RTCPeerConnection || !navigator.mediaDevices?.getUserMedia) return;
   import('./calls.js').then((module) => {
     calls = module.createCalls({
-      db, ref, doc, collection, writeBatch, onSnapshot, getDoc, serverTimestamp,
-      h, icon, toast, explain: explainDevice, avatar, nameOf, durationLabel, serverNow, millis,
+      db, ref, doc, collection, writeBatch, onSnapshot, getDoc, getDocFromServer, updateDoc, runTransaction, serverTimestamp,
+      randomId, isIos, h, icon, toast, explain: explainDevice, avatar, nameOf, durationLabel, serverNow, millis,
       me: () => S?.uid,
       isFriend: (uid) => Boolean(S?.friends.has(uid)),
       onStart: () => { cancelVoice(); stopPlayer(); },
+      // Appel en cours sur un autre de mes appareils (ou avant un rechargement).
+      onElsewhere: (conv) => {
+        $('call-bar').hidden = !conv;
+        $('call-bar').dataset.cid = conv?.cid || '';
+        render();
+      },
       onRing: (cid, kind) => notify(cid, { kind: 'call', text: kind }, true),
       log: (cid, kind, dur) => {
         if (!S?.friends.has(otherOf(cid))) return;
@@ -4131,7 +4472,7 @@ function loadExtras() {
   import('./extras.js').then((module) => {
     extras = module.createExtras({
       $, h, icon, ref, sheet, modal, toast, busy, norm, reconcile, emptyItem, explain, millis, stampLabel, avatar, nameOf, openConversation,
-      getDocs, updateDoc, deleteField, serverTimestamp, newRules, loadMedia, destinations, forward, jumpTo,
+      getDocs, updateDoc, deleteField, serverTimestamp, newRules, loadMedia, isOver, destinations, forward, jumpTo,
       me: () => S?.uid,
       chat: () => chat,
       conv: (cid) => S?.convs.get(cid),
@@ -4201,7 +4542,7 @@ function startCall(kind) {
   try {
     requireOnline();
     requireNewRules();
-    calls.start(chat.cid, chat.other, kind, S.convs.get(chat.cid)?.call);
+    calls.start(chat.cid, chat.other, kind, S.convs.get(chat.cid));
   } catch (e) {
     toast(explain(e), 'error');
   }

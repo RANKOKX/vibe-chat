@@ -113,6 +113,8 @@
 <div id="app" hidden>
   <div id="offline" role="status" hidden>Hors connexion. Tes messages partiront au retour du réseau.</div>
 
+  <button id="call-bar" type="button" hidden><span id="call-bar-text"></span><b>Continuer ici</b></button>
+
   <div class="panes">
     <div class="side">
       <main class="views">
@@ -241,7 +243,7 @@
           <button id="chat-search-down" class="icon-btn" type="button" aria-label="Résultat plus récent"></button>
           <button id="chat-search-close" class="icon-btn" type="button" aria-label="Fermer la recherche"></button>
         </div>
-        <p id="eph-bar" class="eph-bar" hidden>Chat éphémère : tout s'efface quand vous êtes partis tous les deux.</p>
+        <p id="eph-bar" class="eph-bar" hidden><span id="eph-text"></span></p>
 
         <div class="msgs-wrap">
           <div id="msgs" class="msgs" tabindex="0" aria-label="Messages"></div>
@@ -261,6 +263,14 @@
           <button id="reply-close" class="icon-btn" type="button" aria-label="Annuler la réponse"></button>
         </div>
 
+        <div id="upload-bar" class="upload-bar" hidden>
+          <div>
+            <span id="upload-text"></span>
+            <progress id="upload-progress" max="1" value="0" aria-label="Envoi du fichier"></progress>
+          </div>
+          <button id="upload-stop" class="icon-btn" type="button" aria-label="Annuler l'envoi"></button>
+        </div>
+
         <div id="recorder" class="recorder" role="group" aria-label="Enregistrement d'un vocal" hidden>
           <button id="rec-cancel" class="icon-btn" type="button" aria-label="Supprimer le vocal"></button>
           <span id="rec-time" class="rec-time" role="timer">0:00</span>
@@ -274,6 +284,7 @@
             <textarea id="input" rows="1" maxlength="2000" placeholder="Écris un message…" aria-label="Écrire un message" enterkeyhint="send"></textarea>
             <span id="counter" class="counter" hidden></span>
           </div>
+          <button id="btn-file" class="icon-btn" type="button" aria-label="Joindre un fichier"></button>
           <button id="btn-emoji" class="icon-btn" type="button" aria-label="Ajouter un emoji" hidden></button>
           <button id="btn-mic" class="icon-btn" type="button" aria-label="Enregistrer un vocal"></button>
           <button id="btn-heart" class="icon-btn" type="button" aria-label="Envoyer un cœur"></button>
@@ -286,6 +297,7 @@
 
 <input id="file-photo" type="file" accept="image/*" hidden>
 <input id="file-image" type="file" accept="image/*" multiple hidden>
+<input id="file-doc" type="file" multiple hidden>
 <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
 
 <script type="module" src="app.js" onerror="vibeFail('VibeChat n\'a pas pu se charger. Vérifie ta connexion internet, puis recharge la page.')"></script>

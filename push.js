@@ -271,7 +271,7 @@ export function createPush(app) {
   }
 
   function wording(kind, label, who) {
-    const what = kind === 'image' ? 'Nouvelle photo' : kind === 'audio' ? 'Nouveau message vocal' : kind === 'call' ? label : 'Nouveau message';
+    const what = kind === 'image' ? 'Nouvelle photo' : kind === 'audio' ? 'Nouveau message vocal' : kind === 'call' ? label : kind === 'file' ? 'Nouveau fichier' : 'Nouveau message';
     return who ? `${who} : ${what.toLowerCase()}` : what;
   }
 
