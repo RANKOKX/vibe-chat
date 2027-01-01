@@ -1,8 +1,10 @@
 # VibeChat
 
 Messagerie privée en temps réel, en français, pensée d'abord pour l'iPhone : à deux ou en petit groupe, avec textes, photos, vocaux, fichiers, réponses, réactions, thèmes, notes, chat éphémère, appels et notifications.
-HTML, CSS et JavaScript sans build, reliés à Firebase Auth et Firestore (plan Spark gratuit).
+HTML, CSS et JavaScript sans build, reliés à Firebase Auth et Firestore (plan Spark gratuit), au Google Drive de chaque utilisateur pour les médias, et à un petit serveur Vercel (offre gratuite).
 Le site est prévu pour `https://rankokx.github.io/vibe-chat/`. Il demande iOS 15.4 ou plus récent, ou un navigateur récent sur ordinateur et Android.
+
+**Pour mettre la version 2.0 en ligne, suis [DEPLOIEMENT.md](DEPLOIEMENT.md).**
 
 ## Fichiers
 
@@ -13,9 +15,12 @@ Le site est prévu pour `https://rankokx.github.io/vibe-chat/`. Il demande iOS 1
 | `app.js` | L'application |
 | `calls.js` | Appels audio et vidéo, chargés à part : s'ils échouent, le reste continue |
 | `extras.js` | Emojis, visionneuse, photos partagées, transfert, recherche, thèmes, surnoms et notes, chargés à part |
+| `drive.js` | Google Drive : vérification de l'accès, chiffrement, envoi, lecture et suppression des médias. Contient l'adresse du serveur (`SERVER`) |
 | `push.js` | Notifications, chargées à part. Contient l'adresse du relais (`RELAY`) |
-| `admin.js` | Panneau d'administration, chargé seulement pour l'administrateur |
-| `relais/api/notify.mjs` | Relais de notifications, à installer hors de GitHub Pages (étape 7) |
+| `admin.js` | Fenêtre d'administration, chargée seulement pour l'administrateur |
+| `relais/api/notify.mjs` | Relais de notifications (Vercel) |
+| `relais/api/drive.mjs`, `oauth.mjs`, `admin.mjs`, `_lib/` | Serveur Google Drive et actions d'administration (Vercel) |
+| `relais/.env.example` | Variables à créer dans Vercel, sans valeur |
 | `firebase.js` | Configuration et initialisation de Firebase |
 | `firestore.rules` | Règles de sécurité, à publier dans la console Firebase |
 | `sw.js`, `manifest.webmanifest` | Installation sur l'écran d'accueil et ouverture hors connexion |
@@ -74,23 +79,21 @@ Dans `firebase.js`, remplace les six valeurs de `firebaseConfig` par celles de l
 
 Sur iPhone : ouvre l'adresse dans Safari, **Partager**, **Sur l'écran d'accueil**, puis connecte-toi **depuis l'app installée** (elle ne partage pas la session de Safari).
 
-### 7. Notifications, app fermée (relais gratuit)
+### 7. Serveur Vercel : notifications et Google Drive
 
-Apple, Google et Mozilla n'acceptent une notification que d'un serveur, et le plan Spark n'en fournit pas. Le dossier `relais` contient ce serveur : un seul petit fichier, qui transmet des notifications déjà chiffrées. Il ne peut pas les lire, n'a aucun mot de passe et n'accède pas à Firebase.
+Apple, Google et Mozilla n'acceptent une notification que d'un serveur, et le plan Spark n'en fournit pas. Le dossier `relais` contient ce serveur. `notify.mjs` transmet des notifications déjà chiffrées : il ne peut pas les lire et n'accède pas à Firebase. Les autres fichiers gèrent les accès Google Drive, et demandent les variables d'environnement décrites dans DEPLOIEMENT.md.
 
 1. Sur [vercel.com](https://vercel.com), connecte-toi avec GitHub (offre gratuite Hobby), puis **Add New**, **Project**, et importe `vibe-chat`.
 2. Dans **Root Directory**, choisis `relais`. Laisse le reste, puis **Deploy**.
 3. Copie l'adresse obtenue. Dans `push.js`, écris-la suivie de `/api/notify`, par exemple `const RELAY = 'https://vibe-chat-relais.vercel.app/api/notify';`, puis publie `push.js`.
 
-Sans relais, tout le reste de l'app fonctionne, mais une notification n'arrive que si VibeChat est encore ouverte en arrière-plan (ordinateur, Android). Sur iPhone, elle n'arrive pas. Si le site change d'adresse, modifie `SITES` dans `relais/api/notify.mjs`.
+**Sans ce serveur, VibeChat 2.0 ne s'ouvre pas** : c'est lui qui vérifie le Google Drive de chacun. Si le site change d'adresse, modifie `SITES` dans `notify.mjs` et la variable `SITE_URL` ; si le serveur change d'adresse, `SERVER` dans `drive.js`, `RELAY` dans `push.js`, la variable `SERVER_URL` et l'URI de redirection Google.
 
 Sur iPhone (iOS 16.4 ou plus récent), chacun ajoute VibeChat à l'écran d'accueil, l'ouvre depuis son icône, puis coche **Notifications** dans **Profil**. L'app l'explique aussi.
 
 ### Publier une mise à jour
 
-Envoie les fichiers modifiés et augmente `VERSION` en haut de `sw.js` (et de `app.js` pour l'affichage). En ligne, l'app charge toujours les fichiers du site : la nouvelle version apparaît au prochain chargement. Si `firestore.rules` change, republie-le dans la console **avant** d'envoyer les fichiers : GitHub ne le fait pas. Les règles 1.5.0 acceptent aussi l'app 1.3.0. Ne publie jamais l'app 1.5.0 avant ses règles.
-
-**Attention en passant à la 1.5.0 :** tout message de plus de 7 jours est supprimé définitivement à la première ouverture de l'app.
+Envoie les fichiers modifiés et augmente `VERSION` en haut de `sw.js` (et de `app.js` pour l'affichage). En ligne, l'app charge toujours les fichiers du site : la nouvelle version apparaît au prochain chargement. Si `firestore.rules` change, republie-le dans la console **avant** d'envoyer les fichiers : GitHub ne le fait pas. Les règles 2.0.0 n'acceptent pas l'app 1.5.0 : publie les deux à la suite, dans l'ordre de DEPLOIEMENT.md.
 
 ## Gestes et raccourcis
 
@@ -106,20 +109,35 @@ Envoie les fichiers modifiés et augmente `VERSION` en haut de `sw.js` (et de `a
 | Liste | appui long (clic droit) | épingler, mettre en sourdine, marquer comme non lu |
 | Nom en haut de la conversation | toucher | paramètres : recherche, sourdine, épingle, thème, surnoms, photos partagées, durée de vie des messages, chat éphémère |
 
+## Google Drive
+
+**Obligatoire.** Après la connexion Google, l'écran « Connectez votre Drive » est le seul accessible tant que le serveur n'a pas vérifié auprès de Google que le Drive répond. Ce n'est pas qu'un écran : le serveur écrit `drives/{uid}.ok`, lui seul peut le faire, et sans ce champ `firestore.rules` refuse toute lecture et toute écriture.
+
+**Une seule autorisation.** L'accès permanent reste sur le serveur, chiffré (AES-256-GCM, clé `DRIVE_SECRET`) dans `driveSecrets/{uid}`, que personne ne peut lire dans l'app. À chaque ouverture, le serveur le renouvelle et prête à l'app un accès d'une heure, gardé en mémoire seulement. Il n'y a donc rien à refaire, y compris dans l'app installée sur iPhone.
+
+**Accès minimal.** `drive.file` : VibeChat ne voit que les fichiers qu'il a créés. Le Drive doit être celui du compte Google utilisé pour VibeChat.
+
+**Envoi.** L'app chiffre le média (AES-256-GCM, une clé neuve par média, liée à la conversation et au message), l'écrit dans le dossier « VibeChat » de l'expéditeur, vérifie sa taille, puis envoie le message avec l'identifiant Drive et la clé. Un envoi coupé reprend où il en était.
+
+**Réception.** Le fichier reste privé, sans lien public. Le destinataire le demande au serveur, qui vérifie son identité, la conversation et la durée de vie, puis transmet le fichier toujours chiffré. L'app le déchiffre avec la clé du message.
+
+**Suppression.** Un média supprimé, expiré ou vu une seule fois est retiré du Drive de son auteur, même si c'est l'app d'un autre membre qui s'en aperçoit : le serveur vérifie qu'il y a droit. En filet de sécurité, l'app de l'auteur enlève une fois par jour tout média de plus de 7 jours. Dans tous les cas, la clé disparaît avec le message : un fichier oublié reste illisible.
+
+**Médias d'avant la 2.0.** Ils restent dans Firestore et s'ouvrent normalement jusqu'à leur expiration, 7 jours au plus. Aucune migration n'est nécessaire. Un envoi 1.5.0 interrompu n'est pas repris, et les photos de profil restent dans Firestore.
+
 ## Administration
 
-Le compte Google administrateur est écrit une seule fois, dans la fonction `isAdmin()` de `firestore.rules`. Pour en changer, modifie cette adresse et republie les règles. L'app ne la contient pas : elle demande au serveur si le compte connecté est administrateur.
+Le compte administrateur est écrit à deux endroits : la fonction `isAdmin()` de `firestore.rules` et la variable `ADMIN_EMAIL` de Vercel. L'app ne le contient pas : elle demande à Firestore si le compte connecté est administrateur.
 
-Dans **Profil**, **Administration** permet de :
+Dans **Profil**, **Administration** :
 
-- voir tous les comptes, du plus récent au plus ancien, avec leur date d'inscription et leur dernière visite ;
-- **bannir** un compte : il est déconnecté aussitôt et le serveur lui refuse toute lecture et tout envoi, même avec une app modifiée. Ses amis gardent la conversation et ses anciens messages ;
-- **autoriser** de nouveau un compte banni : il retrouve tout ;
-- **valider les nouveaux comptes** : une fois ce réglage activé, un nouvel arrivant attend un accord avant d'entrer. Les comptes existants ne sont pas concernés.
+- **Comptes** : liste avec date d'inscription, dernière visite et état du Drive ; bannir et autoriser, déconnecter le Drive d'un compte, valider les nouveaux comptes un par un.
+- **Réglages** : durées de vie proposées et durée par défaut des nouvelles conversations, fichiers (activés, taille de 1 à 25 Mo, types refusés), durée des vocaux, appels, création de groupes, inscriptions, annonce en haut de l'app. Deux actions s'appliquent aux conversations existantes : corriger les durées qui ne sont plus permises, ou mettre la durée par défaut partout.
+- **Journal** : les 50 dernières actions. Il ne peut être ni modifié ni effacé depuis l'app.
 
-L'administrateur ne voit ni les messages, ni les codes amis, ni les adresses e-mail dans l'app. Pour retrouver une adresse, touche un compte, copie son identifiant et cherche-le dans la console Firebase, **Authentication**.
+Les règles contrôlent chaque valeur et les limites s'appliquent aussi à une app modifiée. L'administrateur ne voit ni les messages, ni les codes amis, ni les adresses e-mail, ni les accès Drive. Pour retrouver une adresse, touche un compte, copie son identifiant et cherche-le dans la console Firebase, **Authentication**.
 
-Une personne bannie peut revenir avec un autre compte Google : si le lien a fuité, active la validation des nouveaux comptes.
+Une personne bannie peut revenir avec un autre compte Google : si le lien a fuité, active la validation des nouveaux comptes ou ferme les inscriptions.
 
 ## Modèle de données
 
@@ -136,12 +154,16 @@ Les heures sont toujours celles du serveur.
 | `photos/{uid}` | `data` (JPEG base64), `v`, `updatedAt` | connecté | son propriétaire, 200 000 caractères au plus |
 | `presence/{uid}` | `online`, `lastSeen` | ses amis et l'administrateur | soi, qui peut aussi la retirer |
 | `barred/{uid}` | `state` (`banned` ou `waiting`), `at`. Présent : compte sans accès | soi et l'administrateur | l'administrateur ; un nouveau compte peut se mettre en attente |
+| `drives/{uid}` | `ok`, `folder`, `barred`, `at` | soi et l'administrateur | le serveur ; `barred` par l'administrateur |
+| `driveSecrets/{uid}` | accès Google Drive chiffrés | personne | le serveur |
+| `settings/app` | réglages généraux | connecté | l'administrateur, avec une ligne de journal |
+| `adminLog/{id}` | `by`, `action`, `detail`, `at` | l'administrateur | ajout par l'administrateur ou le serveur |
 | `settings/approval` | `at`. Présent : les nouveaux comptes sont validés un par un | connecté | l'administrateur |
 | `users/{uid}/push/{appareil}` | adresse et clés de notification d'un appareil, `at` | soi et ses amis | soi |
 | `conversations/{uidA_uidB}` | `members`, `createdAt`, `last`, `unread`, `readAt`, et selon l'usage `eph`, `inside`, `call`, `theme`, `nick`, `mute`, `ttl` | les deux membres | les deux membres, selon l'action |
-| `conversations/…/messages/{id}` | `from`, `kind`, `text`, `w`, `h`, `likes`, `deleted`, `at`, et selon l'usage `reply`, `dur`, `wave`, `edited`, `fwd`, `once`, `size`, `n` | les deux membres | l'auteur ; chacun gère sa réaction ; le destinataire ouvre une photo à vue unique |
-| `conversations/…/media/{id}` | `from`, `data` (base64), `at`, `mime` pour un vocal | les deux membres | l'auteur, 500 000 caractères pour une image, 900 000 pour un vocal |
-| `conversations/…/chunks/{message}_{0 à 5}` | morceau d'un fichier joint : `from`, `data` (900 000 octets au plus), `at` | les deux membres | l'auteur ; effacé par l'auteur, ou par chacun une fois expiré |
+| `conversations/…/messages/{id}` | `from`, `kind`, `text`, `w`, `h`, `likes`, `deleted`, `at`, et selon l'usage `reply`, `dur`, `wave`, `edited`, `fwd`, `once`, `size`, et pour un média `file` (identifiant Drive), `key` (clé), `mime` | les deux membres | l'auteur ; chacun gère sa réaction ; le destinataire ouvre une photo à vue unique |
+| `conversations/…/media/{id}` | image ou vocal d'avant la 2.0 | les deux membres | plus personne ; effacé à l'expiration |
+| `conversations/…/chunks/{id}` | fichier joint d'avant la 2.0, en morceaux | les deux membres | plus personne ; effacé à l'expiration |
 | `conversations/…/typing/{uid}` | `on`, `at` | les deux membres | soi |
 | `conversations/…/calls/{id}` | `from`, `kind`, `offer`, `answer`, `at`, `link` (liaison refaite en cours d'appel), effacé à la fin de l'appel | les deux membres | l'appelant, puis la réponse de l'autre |
 | `groups/{id}` | `name`, `members` (9 au plus), `admin`, `createdAt`, `last`, `readAt`, et selon l'usage `theme`, `mute`, `ttl` | ses membres | ses membres, selon l'action |
@@ -153,13 +175,13 @@ Choix à connaître :
 - **Amitié.** Elle existe des deux côtés ou d'aucun. Pour la créer, il faut fournir le code actuel de l'autre personne : les règles le vérifient.
 - **Blocage.** Il supprime l'amitié et empêche de la recréer. Comme écrire, réagir ou voir la présence exige d'être amis, tout est coupé d'un coup.
 - **Suppression.** Le texte et l'image sont vraiment effacés de la base ; il reste la mention « Message supprimé ».
-- **Durée de vie des messages.** Réglée par conversation : 1, 5, 10, 16, 20 ou 24 heures, ou 7 jours (le réglage de départ et le maximum). Dans un groupe, seul l'administrateur la change. Un message expiré disparaît de l'écran, puis l'app le supprime de Firestore avec sa photo, son vocal ou son fichier, même non lu. Le plan gratuit n'a pas de tâche de fond : la suppression a lieu quand un membre a l'app ouverte. Si personne ne l'ouvre, elle attend la prochaine ouverture.
-- **Fichiers joints.** Tous formats, 5 Mo au plus, 5 à la fois. Un document Firestore étant limité à 1 Mio, un fichier est rangé en 6 morceaux au plus.
+- **Durée de vie des messages.** Réglée par conversation : 1, 5, 10, 16, 20 ou 24 heures, ou 7 jours (le réglage de départ et le maximum). Dans un groupe, seul l'administrateur la change. Un message expiré disparaît de l'écran, puis l'app le supprime de Firestore, et le serveur retire son média du Drive, même non lu. Il n'y a pas de tâche de fond : la suppression a lieu quand un membre a l'app ouverte. Si personne ne l'ouvre, elle attend la prochaine ouverture.
+- **Fichiers joints.** 5 Mo au plus par défaut (25 au maximum, réglable), 5 à la fois. Le type est reconnu à l'extension du nom : un fichier renommé passe.
 - **Chat éphémère.** Quand les deux ont lu puis quitté la conversation, messages, photos et vocaux sont effacés de la base, y compris ceux d'avant l'activation. Un message pas encore lu est gardé jusqu'à sa lecture. Sans serveur, c'est l'app du dernier parti qui efface ; si les deux apps sont fermées d'un coup, l'effacement a lieu à la prochaine ouverture de l'une d'elles. Une personne sans nouvelles depuis 2 min 30 est considérée comme partie. Chacun des deux peut activer ou couper ce mode.
 - **Réponses.** Seul l'identifiant du message cité est enregistré : si le message est supprimé, la citation l'est aussi.
 - **Réactions.** Une par personne et par message, dans `likes`. Le cœur garde la valeur `true` des versions précédentes ; les autres sont l'emoji lui-même.
 - **Modification.** Texte seulement, par son auteur, dans les 15 minutes. Les règles vérifient le délai avec l'heure du serveur, et la mention « Modifié » est obligatoire.
-- **Photo à voir une seule fois.** À deux seulement. Quand le destinataire l'ouvre, l'image est effacée de la base dans la même opération. L'expéditeur ne peut pas la rouvrir. Rien n'empêche une capture d'écran, et un ami resté sur l'app 1.2.0 la voit comme une photo normale.
+- **Photo à voir une seule fois.** À deux seulement. Quand le destinataire l'ouvre, sa clé est effacée dans la même opération, puis le fichier est retiré du Drive. L'expéditeur ne peut pas la rouvrir. Rien n'empêche une capture d'écran, et un ami resté sur l'app 1.2.0 la voit comme une photo normale.
 - **Thème et surnoms.** Ils sont communs à la conversation : les deux voient le changement.
 - **Sourdine, épingles, non lu à la main.** Ils ne concernent que soi. La sourdine coupe les notifications, pas les messages ; l'autre membre pourrait techniquement la lire dans la base.
 - **Notes.** 60 caractères, visibles 24 heures dans la liste des amis. Une note expirée n'est plus affichée ; elle est remplacée ou retirée à la suivante.
@@ -167,7 +189,7 @@ Choix à connaître :
 - **Brouillons.** Ils restent sur l'appareil, et sont effacés à la déconnexion.
 - **Groupes.** L'administrateur invite ses propres amis, retire des membres et renomme. S'il part, le plus ancien membre le remplace. Le dernier parti efface tout.
 - **Notifications.** Elles disent qui écrit, jamais ce qui est écrit. L'app de l'expéditeur les chiffre pour l'appareil du destinataire. L'adresse change dès qu'un ami est retiré ou bloqué.
-- **Images et vocaux.** Ils sont rangés à part et chargés seulement quand ils approchent de l'écran.
+- **Images et vocaux.** Ils sont chargés seulement quand ils approchent de l'écran.
 
 ## Limites connues
 
@@ -183,7 +205,8 @@ Détails : [documentation Firebase](https://firebase.google.com/docs/auth/web/re
 - Un message coûte 2 écritures, 1 de plus quand il est lu, et environ 2 pour « en train d'écrire ». Cela fait autour de 4 000 messages par jour pour tout le projet.
 - Chaque demande au serveur vérifie que le compte n'est pas banni, ce qui compte 1 lecture de plus.
 - La présence coûte 1 écriture par minute et par personne ayant l'app ouverte, et 1 lecture pour chaque ami connecté.
-- Les images et fichiers prennent la place, pour toute l'app : environ 2 000 images à la taille maximale, ou 200 fichiers de 5 Mo, remplissent la base. La durée de vie des messages la vide au fur et à mesure.
+- Un média reçu coûte 4 lectures au serveur, une seule fois par appareil (il est gardé chiffré sur l'appareil, 7 jours au plus). Son poids compte dans le trafic Vercel, plus dans celui de Firestore.
+- Les médias n'occupent plus Firestore, mais le nombre de messages par jour reste la limite de toute l'app.
 
 Quand un quota est atteint, l'app le dit. Les compteurs repartent à zéro chaque jour vers 9 h, heure de Paris (minuit en Californie).
 
@@ -191,7 +214,11 @@ Quand un quota est atteint, l'app le dit. Les compteurs repartent à zéro chaqu
 
 **Notifications.** App fermée, elles demandent le relais (étape 7). Au plus une toutes les 10 secondes par conversation. Si le destinataire semble encore en ligne, l'app de l'expéditeur attend 20 secondes et ne prévient que si le message n'est toujours pas lu.
 
-**Vocaux.** 2 minutes au plus. Un vocal d'une minute pèse environ 0,3 Mo ; certains navigateurs enregistrent plus lourd, et l'app s'arrête alors à la taille maximale.
+**Google Drive.** Google peut imposer une nouvelle autorisation : accès retiré par la personne, 6 mois sans utilisation, règle de sécurité du compte ou d'une organisation, app restée en mode « Test ». L'espace est celui du compte (Drive, Gmail et Photos réunis). Si l'auteur efface un fichier, retire l'accès ou ferme son compte Google, le média ne s'ouvre plus chez les autres.
+
+**Hors connexion.** L'app ne s'ouvre plus sans réseau, puisque le Drive doit être vérifié. Une coupure pendant l'utilisation est tolérée tant que l'accès en cours est valable (une heure au plus). Un envoi en échec se perd si la page est fermée.
+
+**Vocaux.** 2 minutes au plus par défaut (réglable de 30 secondes à 5 minutes).
 
 **Appels.** À deux seulement. Le son et l'image passent directement d'un appareil à l'autre. Sans serveur relais d'appel (payant), certains réseaux 4G, 5G ou d'entreprise ne peuvent pas se joindre : l'app le dit et conseille le Wi-Fi. L'autre doit avoir l'app ouverte pour que ça sonne ; avec le relais de notifications, il est prévenu et peut l'ouvrir pendant les 40 secondes de sonnerie.
 
@@ -201,7 +228,7 @@ Quand un quota est atteint, l'app le dit. Les compteurs repartent à zéro chaqu
 
 **Groupes.** 9 personnes au plus, sans appel ni chat éphémère. Les non-lus sont signalés par un point, sans compte.
 
-**Confidentialité.** Les échanges sont chiffrés pendant le transport, mais pas de bout en bout : le propriétaire du projet Firebase peut lire la base. Une personne connectée qui connaît déjà ton identifiant interne (un ancien ami, par exemple) peut encore voir ton nom, ta bio et ta photo.
+**Confidentialité.** Les échanges ne sont pas chiffrés de bout en bout : les textes et les clés des médias sont dans Firestore, que le propriétaire du projet peut lire. Le serveur Vercel détient de quoi accéder aux fichiers VibeChat de chaque Drive et à la base : ses variables d'environnement sont à protéger comme un mot de passe. En cas de doute, supprime la clé du compte de service, change le code secret du client OAuth et `DRIVE_SECRET`. Une personne connectée qui connaît déjà ton identifiant interne (un ancien ami, par exemple) peut encore voir ton nom, ta bio et ta photo.
 
 **Suppression de compte.** Elle n'est pas dans l'app : elle se fait dans la console Firebase.
 
@@ -209,7 +236,7 @@ Quand un quota est atteint, l'app le dit. Les compteurs repartent à zéro chaqu
 
 **Recherche.** Dans une conversation, elle parcourt les messages en remontant : une très longue conversation coûte 1 lecture par message parcouru.
 
-**Hors périmètre.** Pas de lecteur vidéo (une vidéo de 5 Mo au plus part en fichier joint), de GIF ni d'autocollants, pas d'aperçu des liens, pas de photo de groupe, de stories ni d'appels de groupe.
+**Hors périmètre.** Pas de lecteur vidéo (une vidéo part en fichier joint), de GIF ni d'autocollants, pas d'aperçu des liens, pas de photo de groupe, de stories ni d'appels de groupe.
 
 ## À tester avec deux comptes réels
 
@@ -241,3 +268,5 @@ Quand un quota est atteint, l'app le dit. Les compteurs repartent à zéro chaqu
 26. Appel depuis le téléphone, puis ouvrir VibeChat sur l'ordinateur et choisir « Continuer ici ».
 27. Fichier PDF et Word dans les deux sens, glisser-déposer sur ordinateur, fichier de plus de 5 Mo.
 28. Durée de vie à 1 heure dans une conversation de test.
+
+Pour la version 2.0, voir aussi la liste de DEPLOIEMENT.md.

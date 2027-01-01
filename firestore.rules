@@ -9,18 +9,32 @@ rules_version = '2';
 // Envoyer un message, réagir, voir la présence ou écrire « en train d'écrire »
 // ne demande donc qu'une seule vérification : « sommes-nous amis ? »
 //
-// Bannissement : signedIn() est faux pour un compte présent dans barred/. Comme
-// toutes les règles passent par cette fonction, un compte banni ne peut plus rien
-// lire ni écrire, même avec une app modifiée.
+// Google Drive obligatoire et bannissement : signedIn() n'est vrai que si
+// drives/{uid} dit « ok » et pas « barred ». Seul le serveur Vercel peut écrire
+// « ok », après avoir vérifié le Drive auprès de Google. Comme toutes les règles
+// passent par cette fonction, un compte sans Drive ou banni ne peut rien lire ni
+// écrire, même avec une app modifiée.
 
 service cloud.firestore {
   match /databases/{database}/documents {
 
     // ───────────── Outils ─────────────
 
-    // Connecté, et ni banni ni en attente d'un accord.
+    // Connecté, Google Drive relié, et ni banni ni en attente d'un accord.
     function signedIn() {
-      return request.auth != null && !isBarred(request.auth.uid);
+      return request.auth != null && hasAccess(request.auth.uid);
+    }
+
+    function hasAccess(uid) {
+      let d = get(/databases/$(database)/documents/drives/$(uid)).data;
+      return d.get('ok', false) == true && d.get('barred', false) == false;
+    }
+
+    // Réglages de l'administrateur. Une valeur absente prend celle écrite ici.
+    function conf() {
+      return exists(/databases/$(database)/documents/settings/app)
+        ? get(/databases/$(database)/documents/settings/app).data
+        : {'v': 0};
     }
 
     function isBarred(uid) {
@@ -82,7 +96,7 @@ service cloud.firestore {
     // l'app restent valides.
 
     function validMessage(d) {
-      return d.keys().hasOnly(['from', 'kind', 'text', 'w', 'h', 'likes', 'deleted', 'at', 'reply', 'dur', 'wave', 'fwd', 'once', 'size', 'n'])
+      return d.keys().hasOnly(['from', 'kind', 'text', 'w', 'h', 'likes', 'deleted', 'at', 'reply', 'dur', 'wave', 'fwd', 'once', 'size', 'file', 'key', 'mime'])
         && d.keys().hasAll(['from', 'kind', 'text', 'w', 'h', 'likes', 'deleted', 'at'])
         && d.from == me()
         && d.at == request.time
@@ -94,7 +108,24 @@ service cloud.firestore {
         && d.get('dur', 0) is int && d.get('wave', '') is string
         && d.get('fwd', true) == true
         && (!('once' in d) || (d.kind == 'image' && d.once == 'new'))
-        && ((!('size' in d) && !('n' in d) && (validText(d) || validImage(d) || validAudio(d) || validCall(d))) || validFile(d));
+        && (!('mime' in d) || (d.kind == 'audio' && d.mime in ['audio/mp4', 'audio/webm', 'audio/ogg']))
+        && (d.kind in ['image', 'audio', 'file']
+              ? validDrive(d) && validKind(d, conf())
+              : !('size' in d) && !('file' in d) && !('key' in d) && (validText(d) || validCall(d)));
+    }
+
+    // Média : rangé sur le Google Drive de l'auteur, chiffré. « file » est son
+    // identifiant Drive, « key » la clé AES-256 (44 caractères), « size » son poids.
+    function validDrive(d) {
+      return d.file is string && d.file.matches('[A-Za-z0-9_-]{10,120}')
+        && d.key is string && d.key.matches('[A-Za-z0-9+/]{43}=')
+        && d.size is int && d.size > 0;
+    }
+
+    function validKind(d, c) {
+      return d.kind == 'image' ? validImage(d)
+        : d.kind == 'audio' ? validAudio(d, c)
+        : validFile(d, c);
     }
 
     function validText(d) {
@@ -108,15 +139,17 @@ service cloud.firestore {
       return d.kind == 'image'
         && d.text == ''
         && d.w > 0 && d.w <= 4000 && d.h > 0 && d.h <= 4000
+        && d.size <= 5242880
         && d.get('dur', 0) == 0 && d.get('wave', '') == '';
     }
 
     // Vocal : durée en millisecondes, et une petite forme d'onde en chiffres.
-    function validAudio(d) {
+    function validAudio(d, c) {
       return d.kind == 'audio'
         && d.text == ''
         && d.w == 0 && d.h == 0
-        && d.dur > 0 && d.dur <= 180000
+        && d.dur > 0 && d.dur <= c.get('voiceMax', 120) * 1000 + 2000
+        && d.size <= 10485760
         && d.wave.matches('[0-9]{0,60}');
     }
 
@@ -129,25 +162,16 @@ service cloud.firestore {
         && d.get('wave', '') == '';
     }
 
-    // Fichier joint : 5 Mo au plus, rangé en « n » morceaux dans chunks/. Le texte
-    // est le nom du fichier, « size » son poids en octets.
-    function validFile(d) {
-      return d.kind == 'file'
-        && d.text.size() > 0 && d.text.size() <= 120
+    // Fichier joint : le texte est son nom. Taille et types refusés viennent des
+    // réglages de l'administrateur.
+    function validFile(d, c) {
+      let parts = d.text.lower().split('[.]');
+      return d.text.size() > 0 && d.text.size() <= 120
         && d.w == 0 && d.h == 0
         && d.get('dur', 0) == 0 && d.get('wave', '') == ''
-        && d.size is int && d.size > 0 && d.size <= 5242880
-        && d.n is int && d.n >= 1 && d.n <= 6;
-    }
-
-    // Un morceau de fichier, envoyé avant le message qui l'annonce.
-    function validChunk(d, id) {
-      return id.matches('[A-Za-z0-9]{1,40}_[0-5]')
-        && d.keys().hasOnly(['from', 'data', 'at'])
-        && d.keys().hasAll(['from', 'data', 'at'])
-        && d.from == me()
-        && d.at == request.time
-        && d.data is bytes && d.data.size() > 0 && d.data.size() <= 900000;
+        && c.get('files', true) == true
+        && d.size <= c.get('fileMax', 5) * 1048576
+        && !(parts[parts.size() - 1] in c.get('blocked', ['exe', 'bat', 'cmd', 'com', 'msi', 'scr', 'vbs', 'ps1', 'jar', 'apk', 'app', 'dmg', 'pkg']));
     }
 
     // ───────────── Durée de vie des messages ─────────────
@@ -158,24 +182,14 @@ service cloud.firestore {
       return request.time >= at + duration.value(c.get('ttl', 168), 'h');
     }
 
+    // Durées proposées : toutes, ou celles gardées par l'administrateur.
     function validTtl(d) {
-      return d.ttl in [1, 5, 10, 16, 20, 24, 168];
+      return d.ttl in conf().get('ttls', [1, 5, 10, 16, 20, 24, 168]);
     }
 
-    function hasMedia(d) {
-      return d.kind in ['image', 'audio'];
-    }
-
-    // Image (sans « mime ») ou vocal (avec « mime »).
-    function validMedia(d) {
-      return d.keys().hasOnly(['from', 'data', 'at', 'mime'])
-        && d.keys().hasAll(['from', 'data', 'at'])
-        && d.from == me()
-        && d.at == request.time
-        && d.data is string && d.data.size() > 0
-        && ('mime' in d
-              ? d.mime in ['audio/mp4', 'audio/webm', 'audio/ogg'] && d.data.size() <= 900000
-              : d.data.size() <= 500000);
+    // Nouvelle conversation : elle commence avec la durée par défaut.
+    function defaultTtl(d) {
+      return d.ttl == conf().get('ttl', 168);
     }
 
     // Réaction : la mienne seulement. true vaut ❤️, sinon c'est l'emoji lui-même.
@@ -196,13 +210,14 @@ service cloud.firestore {
       let after = request.resource.data;
       return before.from == me()
         && before.deleted == false
-        && after.diff(before).affectedKeys().hasOnly(['deleted', 'text', 'likes', 'w', 'h', 'reply', 'dur', 'wave', 'size', 'n'])
+        && after.diff(before).affectedKeys().hasOnly(['deleted', 'text', 'likes', 'w', 'h', 'reply', 'dur', 'wave', 'size', 'n', 'file', 'key'])
         && after.deleted == true
         && after.text == ''
         && after.likes.size() == 0
         && after.w == 0 && after.h == 0
         && after.get('dur', 0) == 0 && after.get('wave', '') == ''
-        && after.get('size', 0) == 0 && after.get('n', 0) == 0;
+        && after.get('size', 0) == 0 && after.get('n', 0) == 0
+        && after.get('file', '') == '' && after.get('key', '') == '';
     }
 
     // Modification : mon texte, pendant 15 minutes, et cela se voit (« edited »).
@@ -218,15 +233,17 @@ service cloud.firestore {
         && request.time < before.at + duration.value(15, 'm');
     }
 
-    // Photo à voir une fois : la personne qui la reçoit la marque comme vue.
+    // Photo à voir une fois : la personne qui la reçoit la marque comme vue, et la
+    // clé disparaît avec.
     function opensOnce() {
       let before = resource.data;
       let after = request.resource.data;
       return before.from != me()
         && before.deleted == false
         && before.get('once', '') == 'new'
-        && after.diff(before).affectedKeys().hasOnly(['once'])
-        && after.once == 'seen';
+        && after.diff(before).affectedKeys().hasOnly(['once', 'key'])
+        && after.once == 'seen'
+        && after.get('key', '') == '';
     }
 
     // Aperçu du dernier message, écrit en même temps que lui.
@@ -311,6 +328,8 @@ service cloud.firestore {
         && !('note' in request.resource.data) && !('noteAt' in request.resource.data)
         && request.resource.data.createdAt == request.time
         && existsAfter(/databases/$(database)/documents/users/$(uid)/private/account)
+        // Inscriptions fermées par l'administrateur.
+        && (conf().get('signups', true) == true || isAdmin())
         // Validation activée : le compte naît en attente d'un accord.
         && (!exists(/databases/$(database)/documents/settings/approval)
             || isAdmin()
@@ -410,6 +429,30 @@ service cloud.firestore {
 
     // ───────────── Administration ─────────────
 
+    // Accès de chaque compte. « ok » et « folder » : écrits par le serveur Vercel
+    // seul, qui n'est pas soumis à ces règles. « barred » suit barred/{uid}.
+    match /drives/{uid} {
+      allow get: if isAdmin() || (request.auth != null && request.auth.uid == uid);
+      allow list: if isAdmin();
+
+      function onlyBarred(wanted) {
+        return request.resource.data.diff(resource == null ? {} : resource.data).affectedKeys().hasOnly(['barred'])
+          && request.resource.data.barred == wanted;
+      }
+
+      allow create, update: if (isAdmin() && uid != me()
+            && onlyBarred(existsAfter(/databases/$(database)/documents/barred/$(uid))))
+        // Un nouveau compte se met en attente au moment où il se crée.
+        || (request.auth != null && request.auth.uid == uid && onlyBarred(true)
+            && existsAfter(/databases/$(database)/documents/barred/$(uid)));
+    }
+
+    // Accès permanents à Google Drive, chiffrés : personne ne les lit ici, pas même
+    // l'administrateur. Seul le serveur Vercel y accède.
+    match /driveSecrets/{uid} {
+      allow read, write: if false;
+    }
+
     // Comptes sans accès. Chacun ne voit que son propre état.
     match /barred/{uid} {
       allow get: if isAdmin() || (request.auth != null && request.auth.uid == uid);
@@ -418,7 +461,9 @@ service cloud.firestore {
       function validBar(state) {
         return request.resource.data.keys().hasOnly(['state', 'at'])
           && request.resource.data.state == state
-          && request.resource.data.at == request.time;
+          && request.resource.data.at == request.time
+          // L'accès est coupé dans la même opération.
+          && getAfter(/databases/$(database)/documents/drives/$(uid)).data.barred == true;
       }
 
       // L'administrateur bannit n'importe qui sauf lui-même. Un nouveau compte
@@ -434,16 +479,49 @@ service cloud.firestore {
     }
 
     // settings/approval présent : chaque nouveau compte attend un accord.
+    // settings/app : réglages généraux, lus par toutes les apps.
     // settings/admin n'existe pas : le lire sans refus prouve qu'on est l'administrateur.
     match /settings/{id} {
-      allow get: if isAdmin() || (request.auth != null && id == 'approval');
+      allow get: if isAdmin() || (request.auth != null && id in ['approval', 'app']);
+
+      function validApp(d) {
+        return d.keys().hasOnly(['ttl', 'ttls', 'fileMax', 'voiceMax', 'blocked', 'files', 'calls', 'groups', 'signups', 'notice', 'log', 'at'])
+          && d.keys().hasAll(['ttl', 'ttls', 'fileMax', 'voiceMax', 'blocked', 'files', 'calls', 'groups', 'signups', 'notice', 'log', 'at'])
+          && d.ttls is list && d.ttls.size() >= 1 && d.ttls.size() <= 7
+          && [1, 5, 10, 16, 20, 24, 168].hasAll(d.ttls)
+          && d.ttl in d.ttls
+          && d.fileMax is int && d.fileMax >= 1 && d.fileMax <= 25
+          && d.voiceMax is int && d.voiceMax >= 30 && d.voiceMax <= 300
+          && d.blocked is list && d.blocked.size() <= 40
+          && d.blocked.join(',').matches('([a-z0-9]{1,10}(,[a-z0-9]{1,10})*)?')
+          && d.files is bool && d.calls is bool && d.groups is bool && d.signups is bool
+          && d.notice is string && d.notice.size() <= 200
+          && d.at == request.time
+          // Chaque changement laisse une trace, écrite dans la même opération.
+          && d.log is string && d.log.matches('[A-Za-z0-9]{1,40}')
+          && !exists(/databases/$(database)/documents/adminLog/$(d.log))
+          && existsAfter(/databases/$(database)/documents/adminLog/$(d.log));
+      }
 
       allow create, update: if isAdmin()
-        && id == 'approval'
-        && request.resource.data.keys().hasOnly(['at'])
-        && request.resource.data.at == request.time;
+        && ((id == 'approval'
+              && request.resource.data.keys().hasOnly(['at'])
+              && request.resource.data.at == request.time)
+            || (id == 'app' && validApp(request.resource.data)));
 
       allow delete: if isAdmin() && id == 'approval';
+    }
+
+    // Journal des actions d'administration : on ajoute, on ne modifie ni n'efface.
+    match /adminLog/{id} {
+      allow read: if isAdmin();
+      allow create: if isAdmin()
+        && request.resource.data.keys().hasOnly(['by', 'action', 'detail', 'at'])
+        && request.resource.data.keys().hasAll(['by', 'action', 'detail', 'at'])
+        && request.resource.data.by == me()
+        && request.resource.data.action is string && request.resource.data.action.matches('[a-z]{1,20}')
+        && request.resource.data.detail is string && request.resource.data.detail.size() <= 500
+        && request.resource.data.at == request.time;
     }
 
     // ───────────── Photos de profil personnalisées ─────────────
@@ -506,8 +584,9 @@ service cloud.firestore {
       allow list: if signedIn() && me() in resource.data.members;
 
       allow create: if isMember(cid)
-        && request.resource.data.keys().hasOnly(['members', 'createdAt', 'last', 'unread', 'readAt'])
-        && request.resource.data.keys().hasAll(['members', 'createdAt', 'last', 'unread', 'readAt'])
+        && request.resource.data.keys().hasOnly(['members', 'createdAt', 'last', 'unread', 'readAt', 'ttl'])
+        && request.resource.data.keys().hasAll(['members', 'createdAt', 'last', 'unread', 'readAt', 'ttl'])
+        && defaultTtl(request.resource.data)
         && request.resource.data.members is list
         && request.resource.data.members.size() == 2
         && request.resource.data.members[0] < request.resource.data.members[1]
@@ -633,6 +712,7 @@ service cloud.firestore {
           && after.call.id is string && after.call.id.matches('[A-Za-z0-9]{1,40}')
           && after.call.kind in ['audio', 'video']
           && ((after.call.from == me() && after.call.state == 'ringing' && after.call.at == request.time
+               && conf().get('calls', true) == true
                && areFriends(me(), otherMember(before.members)))
               || (after.call.diff(before.call).affectedKeys().hasOnly(['state', 'beat'])
                   && after.call.state in ['active', 'ended']
@@ -680,10 +760,6 @@ service cloud.firestore {
 
         allow create: if isMember(cid)
           && validMessage(request.resource.data)
-          && (!hasMedia(request.resource.data)
-              || existsAfter(/databases/$(database)/documents/conversations/$(cid)/media/$(mid)))
-          && (request.resource.data.kind != 'file'
-              || exists(/databases/$(database)/documents/conversations/$(cid)/chunks/$(mid + '_' + string(request.resource.data.n - 1))))
           && isLastAfter();
 
         allow update: if isMember(cid)
@@ -699,18 +775,11 @@ service cloud.firestore {
               || wipeable(get(/databases/$(database)/documents/conversations/$(cid)).data));
       }
 
-      // ── Images et vocaux, chargés seulement à l'affichage ──
+      // ── Images et vocaux d'avant la version 2.0 ──
+      // Les nouveaux sont sur Google Drive. Ceux-ci restent lisibles jusqu'à leur
+      // expiration, et plus personne ne peut en ajouter.
       match /media/{mid} {
-        function mediaIsNew() {
-          let m = getAfter(/databases/$(database)/documents/conversations/$(cid)/messages/$(mid)).data;
-          return !exists(/databases/$(database)/documents/conversations/$(cid)/messages/$(mid))
-            && m.from == me()
-            && m.kind == ('mime' in request.resource.data ? 'audio' : 'image');
-        }
-
         allow get: if isMember(cid);
-
-        allow create: if isMember(cid) && validMedia(request.resource.data) && mediaIsNew();
 
         allow delete: if isMember(cid)
           && (resource == null
@@ -720,14 +789,9 @@ service cloud.firestore {
               || getAfter(/databases/$(database)/documents/conversations/$(cid)/messages/$(mid)).data.get('once', '') == 'seen');
       }
 
-      // ── Fichiers joints, en morceaux ──
+      // ── Fichiers joints d'avant la version 2.0, en morceaux ──
       match /chunks/{id} {
         allow get: if isMember(cid);
-
-        allow create: if isMember(cid)
-          && validChunk(request.resource.data, id)
-          && !exists(/databases/$(database)/documents/conversations/$(cid)/messages/$(id.split('_')[0]))
-          && areFriends(me(), otherMember(cid.split('_')));
 
         allow delete: if isMember(cid)
           && (resource == null
@@ -819,8 +883,10 @@ service cloud.firestore {
       allow get, list: if signedIn() && me() in resource.data.members;
 
       allow create: if signedIn()
-        && request.resource.data.keys().hasOnly(['name', 'members', 'admin', 'createdAt', 'last', 'readAt'])
-        && request.resource.data.keys().hasAll(['name', 'members', 'admin', 'createdAt', 'last', 'readAt'])
+        && request.resource.data.keys().hasOnly(['name', 'members', 'admin', 'createdAt', 'last', 'readAt', 'ttl'])
+        && request.resource.data.keys().hasAll(['name', 'members', 'admin', 'createdAt', 'last', 'readAt', 'ttl'])
+        && conf().get('groups', true) == true
+        && defaultTtl(request.resource.data)
         && validName(request.resource.data)
         && request.resource.data.admin == me()
         && request.resource.data.createdAt == request.time
@@ -926,10 +992,6 @@ service cloud.firestore {
           && validMessage(request.resource.data)
           && request.resource.data.kind != 'call'
           && !('once' in request.resource.data)
-          && (!hasMedia(request.resource.data)
-              || existsAfter(/databases/$(database)/documents/groups/$(gid)/media/$(mid)))
-          && (request.resource.data.kind != 'file'
-              || exists(/databases/$(database)/documents/groups/$(gid)/chunks/$(mid + '_' + string(request.resource.data.n - 1))))
           && groupLastAfter();
 
         allow update: if signedIn() && me() in group().members && (erasesMine() || likesMine() || editsMine());
@@ -942,11 +1004,6 @@ service cloud.firestore {
       match /chunks/{id} {
         allow get: if signedIn() && me() in group().members;
 
-        allow create: if signedIn()
-          && me() in group().members
-          && validChunk(request.resource.data, id)
-          && !exists(/databases/$(database)/documents/groups/$(gid)/messages/$(id.split('_')[0]));
-
         allow delete: if signedIn()
           && me() in group().members
           && (resource == null
@@ -957,13 +1014,6 @@ service cloud.firestore {
 
       match /media/{mid} {
         allow get: if signedIn() && me() in group().members;
-
-        allow create: if signedIn()
-          && me() in group().members
-          && validMedia(request.resource.data)
-          && !exists(/databases/$(database)/documents/groups/$(gid)/messages/$(mid))
-          && getAfter(/databases/$(database)/documents/groups/$(gid)/messages/$(mid)).data.from == me()
-          && getAfter(/databases/$(database)/documents/groups/$(gid)/messages/$(mid)).data.kind == ('mime' in request.resource.data ? 'audio' : 'image');
 
         allow delete: if signedIn()
           && (group().members == [me()]

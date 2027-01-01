@@ -161,6 +161,16 @@ input[type="search"]::-webkit-search-decoration { display: none; }
 .notice { padding: 12px 14px; border-radius: 12px; background: var(--soft); text-align: left; font-size: 15px; }
 .notice.error { background: var(--danger-soft); color: var(--danger); }
 #fatal p { color: var(--mut); }
+#drive-wait { display: flex; align-items: center; justify-content: center; gap: 10px; color: var(--mut); }
+#drive-wait[hidden] { display: none; }
+.spin { flex: none; width: 20px; height: 20px; border: 3px solid var(--soft); border-top-color: #a021c0; border-radius: 50%; animation: spin .9s linear infinite; }
+@keyframes spin { to { transform: rotate(1turn); } }
+@media (prefers-reduced-motion: reduce) { .spin { animation-duration: 3s; } }
+.drive-why { display: grid; gap: 10px; text-align: left; }
+.drive-why ul { display: grid; gap: 8px; margin: 0; padding: 14px 16px 14px 34px; border-radius: 14px; background: var(--soft); font-size: 15px; }
+.top-notice { flex: none; padding: calc(8px + var(--safe-t)) 16px 8px; background: var(--soft); text-align: center; font-size: 14px; overflow-wrap: anywhere; }
+.top-notice:not([hidden]) ~ .panes { --safe-t: 0px; }
+.top-notice:not([hidden]) + #call-bar { padding-top: 6px; }
 
 /* ── Structure ── */
 
@@ -694,10 +704,12 @@ button.row:disabled { cursor: default; }
 .file-type { flex: none; width: 46px; height: 46px; display: grid; place-items: center; border-radius: 12px; background: rgba(128, 128, 140, .26); font-size: 12px; font-weight: 800; letter-spacing: .01em; }
 .file-type .ic { width: 25px; height: 25px; }
 .files { display: grid; gap: 12px; }
-.sheet progress, .upload-bar progress { width: 100%; height: 6px; accent-color: #a021c0; }
-.upload-bar { flex: none; display: flex; align-items: center; gap: 8px; padding: 6px 6px 4px 16px; border-top: 1px solid var(--line); font-size: 14px; }
-.upload-bar div { flex: 1; min-width: 0; display: grid; gap: 4px; }
-.upload-bar span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sheet progress { width: 100%; height: 6px; accent-color: #a021c0; }
+/* Envoi d'un média : avancement ou échec, sous la bulle. */
+.job { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 2px 12px; max-width: 280px; margin-left: auto; padding: 4px 6px 0; font-size: 13px; color: var(--mut); }
+.job progress { flex: 1 1 110px; width: 110px; height: 6px; accent-color: #a021c0; }
+.job button { padding: 8px 0; font-weight: 700; color: var(--fg); }
+.job.failed span { flex: 1 1 100%; text-align: right; color: var(--danger); }
 
 /* ── Durée de vie des messages ── */
 
@@ -760,3 +772,19 @@ input[type="range"] { width: 100%; height: 32px; margin: 0; accent-color: #a021c
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
+
+/* ── Administration ── */
+
+.admin-view { display: grid; gap: 14px; }
+.admin-view h3 { margin-top: 10px; }
+.admin-view select, .admin-view input[type="number"] { width: 100%; min-height: 48px; padding: 0 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--soft); color: var(--fg); font: inherit; font-size: 16px; }
+.admin-view .form .fine { justify-self: start; }
+.checks-line { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 0; padding: 0; border: 0; }
+.checks-line legend { padding: 0 0 6px; font-weight: 600; }
+.checks-line label { display: flex; align-items: center; gap: 8px; min-height: 40px; }
+.checks-line input { width: 20px; height: 20px; accent-color: #a021c0; }
+.admin-log { display: grid; gap: 14px; }
+.admin-log > div { display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+.admin-log p { grid-column: 1 / -1; font-size: 15px; overflow-wrap: anywhere; }
+.admin .filters { padding: 2px 0 14px; }
+.switch > .btn { background: var(--bg); }

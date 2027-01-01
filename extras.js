@@ -186,7 +186,7 @@ export function createExtras(app) {
   /** Téléphone : menu de partage (« Enregistrer l'image »). Ordinateur : téléchargement. */
   async function savePhoto(src, photo) {
     if (!src) return;
-    const bytes = Uint8Array.from(atob(src.slice(src.indexOf(',') + 1)), (c) => c.charCodeAt(0));
+    const bytes = await (await fetch(src)).arrayBuffer();
     const day = new Date(photo.time).toISOString().slice(0, 10);
     const file = new File([bytes], `VibeChat-${day}-${photo.id.slice(0, 5)}.jpg`, { type: 'image/jpeg' });
     if (window.matchMedia('(hover: none)').matches && navigator.canShare?.({ files: [file] })) {

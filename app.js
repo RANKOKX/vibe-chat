@@ -9,10 +9,11 @@ import {
   collection, doc, getDoc, getDocs, getDocFromCache, getDocFromServer, setDoc, updateDoc, deleteDoc,
   onSnapshot, query, where, orderBy, limit, startAfter, writeBatch, runTransaction,
   serverTimestamp, increment, deleteField, terminate, clearIndexedDbPersistence,
-  waitForPendingWrites, Bytes,
+  waitForPendingWrites,
 } from './firebase.js';
+import { createDrive } from './drive.js';
 
-const VERSION = '1.5.0';
+const VERSION = '2.0.0';
 
 const MAX = {
   name: 40,
@@ -21,11 +22,9 @@ const MAX = {
   photo: 200_000, // caractères base64 d'une photo de profil (même limite dans les règles)
   image: 500_000, // caractères base64 d'une image envoyée (même limite dans les règles)
   file: 30 * 1024 * 1024, // fichier choisi, avant compression
-  voice: 120_000, // durée d'un vocal, en millisecondes
-  voiceBytes: 640_000, // poids d'un vocal (900 000 caractères base64 dans les règles)
+  voiceBytes: 9_000_000, // poids d'un vocal
   group: 9, // personnes dans un groupe, moi compris (même limite dans les règles)
   photos: 10, // photos envoyées d'un coup
-  doc: 5 * 1024 * 1024, // fichier joint, en octets (même limite dans les règles)
   docs: 5, // fichiers joints envoyés d'un coup
   pins: 3, // conversations épinglées (même limite dans les règles)
 };
@@ -39,7 +38,19 @@ const DAY = 86_400_000;
 const HOUR = 3_600_000;
 const LIVES = [1, 5, 10, 16, 20, 24, 168]; // durée de vie des messages, en heures : jamais sans fin (mêmes valeurs dans les règles)
 const LIFE_MAX = 168;
-const CHUNK = 900_000; // octets par morceau de fichier : un document Firestore pèse 1 Mio au plus
+// Réglages de l'administrateur (settings/app). Sans réglage, ces valeurs : les mêmes que dans les règles.
+const DEFAULT_CONF = {
+  ttl: LIFE_MAX,
+  ttls: LIVES,
+  fileMax: 5, // Mo par fichier joint
+  voiceMax: 120, // secondes par vocal
+  blocked: ['exe', 'bat', 'cmd', 'com', 'msi', 'scr', 'vbs', 'ps1', 'jar', 'apk', 'app', 'dmg', 'pkg'],
+  files: true,
+  calls: true,
+  groups: true,
+  signups: true,
+  notice: '',
+};
 const QUICK = ['❤️', '😂', '😮', '😢', '😡', '👍']; // réactions proposées d'abord
 const TABS = ['messages', 'contacts', 'profil'];
 
@@ -426,7 +437,7 @@ let splashTimer = null;
 
 function showScreen(name) {
   if (name !== 'splash') clearTimeout(splashTimer);
-  for (const id of ['splash', 'login', 'fatal', 'app']) $(id).hidden = id !== name;
+  for (const id of ['splash', 'login', 'drive', 'fatal', 'app']) $(id).hidden = id !== name;
 }
 
 function showFatal(title, text, { retry, canLogout = false } = {}) {
@@ -461,6 +472,86 @@ function loginHint(text) {
   $('login-hint').textContent = text;
   $('login-hint').hidden = !text;
 }
+
+// ── Google Drive obligatoire ──
+// Rien de VibeChat ne s'ouvre tant que le serveur n'a pas vérifié le Drive auprès de
+// Google : ni conversation, ni profil, ni appel. Ce n'est pas qu'un écran : sans cette
+// vérification, firestore.rules refuse aussi toute lecture et toute écriture.
+
+const drive = createDrive({ UserError, idToken: () => auth.currentUser.getIdToken(), me: () => auth?.currentUser?.uid });
+let driveUser = null; // compte pour lequel l'écran Drive est affiché
+let driveBusy = false;
+let driveAway = false; // parti chez Google
+
+/** « error » vide : vérification en cours. */
+function showDrive(user, error = null) {
+  driveUser = user;
+  driveBusy = !error;
+  const act = Boolean(error?.needsUser);
+  $('drive-wait').hidden = Boolean(error);
+  $('drive-wait-text').textContent = 'Vérification de ton Google Drive…';
+  $('drive-why').hidden = !act;
+  $('drive-error').hidden = !error || error.code === 'connect';
+  $('drive-error').textContent = error && error.code !== 'connect' ? explain(error) : '';
+  $('drive-connect').hidden = !act;
+  $('drive-retry').hidden = !error || act;
+  $('drive-who').textContent = user.email ? `Compte : ${user.email}` : '';
+  showScreen('drive');
+}
+
+async function connectDrive() {
+  if (driveBusy) return;
+  const user = driveUser;
+  showDrive(user);
+  $('drive-wait-text').textContent = 'Ouverture de Google…';
+  try {
+    driveAway = true;
+    await drive.begin();
+  } catch (e) {
+    driveAway = false;
+    if (e.code === 'banned' || e.code === 'waiting') closeDoor(user, e.code);
+    else showDrive(user, asDriveError(e));
+  }
+}
+
+const asDriveError = (e) => {
+  if (e instanceof drive.DriveError) return e;
+  console.error(e);
+  return new drive.DriveError('serveur');
+};
+
+/** Le Drive n'est plus valable en cours de route : tout se ferme, sauf l'écran Drive. */
+function dropSession(error) {
+  const user = auth.currentUser;
+  if (!S || !user) return;
+  if (calls) calls.hangUp();
+  endSession();
+  showDrive(user, error);
+}
+
+/** Renouvelle l'accès avant qu'il expire. Une panne passagère ne ferme rien tant qu'il est valable. */
+async function keepDrive() {
+  if (!S || drive.left() > 600_000) return;
+  const id = sessionId;
+  try { await drive.verify(); } catch (e) {
+    if (id !== sessionId) return;
+    if (e.code === 'banned' || e.code === 'waiting') return; // suivi par watchBar
+    const error = asDriveError(e);
+    if (!error.passing) dropSession(error);
+    else if (drive.left() <= 0 && !calls?.active()) dropSession(error);
+  }
+}
+setInterval(keepDrive, 60_000);
+// Revenu de Google sans rechargement (bouton retour, feuille fermée sur iPhone).
+function backFromGoogle() {
+  if (S || !driveUser || $('drive').hidden || !driveAway || document.visibilityState !== 'visible') return;
+  driveAway = false;
+  startSession(driveUser);
+}
+document.addEventListener('visibilitychange', () => setTimeout(backFromGoogle, 400));
+window.addEventListener('pageshow', (e) => { if (e.persisted) backFromGoogle(); });
+// Réseau revenu : on repart tout seul.
+window.addEventListener('online', () => { if (!$('drive').hidden && !$('drive-retry').hidden) startSession(driveUser); });
 
 /** Abandonne une attente trop longue : un message vaut mieux qu'un écran figé. */
 const within = (ms, promise) => Promise.race([promise, wait(ms).then(() => {
@@ -720,6 +811,8 @@ async function leave(notice = '') {
   setBadge(0);
   await Promise.race([waitForPendingWrites(db).catch(() => {}), wait(2500)]);
   endSession();
+  await drive.forget();
+  outbox.clear();
   for (const key of [DRAFTS, 'vibechat-emojis']) try { localStorage.removeItem(key); } catch { /* stockage bloqué */ }
   rememberSession(false);
   try {
@@ -843,6 +936,11 @@ const ref = {
   bars: () => collection(db, 'barred'),
   approval: () => doc(db, 'settings', 'approval'),
   adminProof: () => doc(db, 'settings', 'admin'),
+  conf: () => doc(db, 'settings', 'app'),
+  drive: (uid) => doc(db, 'drives', uid),
+  drives: () => collection(db, 'drives'),
+  log: (id) => (id ? doc(db, 'adminLog', id) : doc(collection(db, 'adminLog'))),
+  logs: (n) => query(collection(db, 'adminLog'), orderBy('at', 'desc'), limit(n)),
   accounts: (n) => query(collection(db, 'users'), orderBy('createdAt', 'desc'), limit(n)),
   presences: () => collection(db, 'presence'),
 };
@@ -851,6 +949,20 @@ async function startSession(user) {
   if (S && S.uid === user.uid) return;
   endSession();
   const id = ++sessionId;
+  showDrive(user);
+  // Retour de Google : s'il y a eu un refus, on l'explique avant de redemander.
+  const back = window.vibeDrive;
+  window.vibeDrive = '';
+  if (back && back !== 'ok') { showDrive(user, new drive.DriveError(back)); return; }
+  try {
+    await drive.verify();
+  } catch (e) {
+    if (id !== sessionId) return;
+    if (e.code === 'banned' || e.code === 'waiting') closeDoor(user, e.code);
+    else showDrive(user, asDriveError(e));
+    return;
+  }
+  if (id !== sessionId) return;
   showSplash('Chargement…');
 
   let bar = '';
@@ -905,6 +1017,10 @@ function watchBar(uid, onChange) {
 }
 
 function closeDoor(user, bar) {
+  if (bar === 'closed') {
+    showFatal('Inscriptions fermées', 'L\'administrateur de VibeChat n\'accepte pas de nouveau compte pour le moment.', { retry: () => startSession(user), canLogout: true });
+    return;
+  }
   if (bar !== 'waiting') { expel(); return; }
   showFatal('Compte en attente', 'Ton inscription est bien reçue. L\'administrateur de VibeChat doit encore l\'accepter : cette page s\'ouvrira toute seule.', { canLogout: true });
   watchBar(user.uid, (state) => {
@@ -950,6 +1066,7 @@ function openSession(user) {
     filter: 'all', // liste des messages : tous, non lus ou groupes
     prefs: { pins: [], marks: [], online: true, read: true },
     ready: { friends: false, convs: false, groups: false, prefs: false },
+    conf: { ...DEFAULT_CONF }, // réglages de l'administrateur
     oldRules: false, // vrai si les règles Firestore publiées sont d'une version précédente
   };
 
@@ -959,6 +1076,17 @@ function openSession(user) {
   const failed = (e) => toast(explain(e), 'error');
 
   watchBar(S.uid, (state) => { if (state) expel(); });
+  // Le serveur a constaté que Google ne reconnaît plus l'autorisation : on ferme aussitôt.
+  listen('drive', ref.drive(S.uid), (snap) => {
+    if (!snap.metadata.fromCache && snap.data()?.ok !== true) dropSession(new drive.DriveError('revoked'));
+  }, { meta: true, onError: () => {} });
+  drive.tidy().catch((e) => console.warn('Ménage du Drive remis à plus tard :', e.code || e));
+  listen('conf', ref.conf(), (snap) => {
+    S.conf = { ...DEFAULT_CONF, ...snap.data() };
+    $('notice').hidden = !S.conf.notice;
+    $('notice').textContent = S.conf.notice;
+    render();
+  }, { onError: (e) => console.warn('Réglages généraux illisibles :', e.code || e) });
   loadAdmin(S.uid);
 
   listen('account', ref.account(S.uid), (snap) => {
@@ -1039,6 +1167,8 @@ function endSession() {
   stopPrefix('');
   for (const s of [...openSheets]) s.close();
   photoCache.clear();
+  $('notice').hidden = true;
+  $('call-bar').hidden = true;
   admin = null;
   S = null;
   document.title = 'VibeChat';
@@ -1203,10 +1333,13 @@ async function ensureProfile(user) {
   return '';
 }
 
-/** Renvoie 'waiting' si le compte créé doit attendre l'accord de l'administrateur. */
+/** Renvoie 'waiting' si le compte créé doit attendre un accord, 'closed' si les inscriptions sont fermées. */
 async function createProfile(user) {
   const approval = await getDoc(ref.approval()).then((d) => d.exists(), () => false);
-  const waits = approval && !await provesAdmin();
+  const isAdmin = await provesAdmin();
+  const waits = approval && !isAdmin;
+  const open = await getDoc(ref.conf()).then((d) => d.data()?.signups !== false, () => true);
+  if (!open && !isAdmin) return 'closed';
   for (let attempt = 0; attempt < 5; attempt += 1) {
     const code = newCode();
     const done = await runTransaction(db, async (tx) => {
@@ -1224,7 +1357,10 @@ async function createProfile(user) {
       });
       tx.set(ref.account(user.uid), { code, updatedAt: serverTimestamp() });
       tx.set(ref.code(code), { uid: user.uid, createdAt: serverTimestamp() });
-      if (waits) tx.set(ref.bar(user.uid), { state: 'waiting', at: serverTimestamp() });
+      if (waits) {
+        tx.set(ref.bar(user.uid), { state: 'waiting', at: serverTimestamp() });
+        tx.update(ref.drive(user.uid), { barred: true });
+      }
       return 'new';
     });
     if (done) return waits && done === 'new' ? 'waiting' : '';
@@ -1300,6 +1436,7 @@ document.addEventListener('visibilitychange', () => {
   if (!S) return;
   if (document.visibilityState === 'visible') {
     startPresence();
+    keepDrive();
     markRead();
     stayInside(true);
     render();
@@ -1755,8 +1892,24 @@ function renderProfile() {
     if (!$('f-notif').classList.contains('busy')) { $('f-notif').checked = notif.on; $('f-notif').disabled = notif.locked; }
   }
 
+  const space = drive.space();
+  const used = space && (space.limit ? `${gigas(space.usage)} utilisés sur ${gigas(space.limit)} (Drive, Gmail et Photos réunis).` : `${gigas(space.usage)} utilisés.`);
+  $('drive-text').textContent = `Connecté. Tes photos, vocaux et fichiers y sont rangés, chiffrés. ${used || ''}`;
+
   $('btn-blocked').hidden = S.blocks.size === 0;
   $('btn-blocked').textContent = `${plural(S.blocks.size, 'Personne bloquée', 'Personnes bloquées')} (${S.blocks.size})`;
+}
+
+const gigas = (bytes) => `${(bytes / 1_073_741_824).toFixed(1).replace('.', ',')} Go`;
+
+async function unlinkDrive(button) {
+  const sure = await ask({
+    title: 'Déconnecter ton Google Drive ?',
+    text: 'VibeChat se fermera jusqu\'à ce que tu le reconnectes, et les médias que tu as envoyés ne pourront plus être ouverts par les autres. Les fichiers chiffrés restent dans le dossier « VibeChat » de ton Drive : tu peux l\'effacer toi-même.',
+    ok: 'Déconnecter',
+    danger: true,
+  });
+  if (sure && await busy(button, () => drive.disconnect()) && S) dropSession(new drive.DriveError('connect'));
 }
 
 function openEditProfile() {
@@ -1993,6 +2146,7 @@ async function addFriend(fid, code) {
       const owner = await tx.get(ref.code(code));
       const already = await tx.get(ref.friend(me, fid));
       const conv = await tx.get(ref.conv(cid));
+      const conf = await tx.get(ref.conf());
       if (!owner.exists() || owner.data().uid !== fid) throw new UserError('Ce code vient de changer. Demande le nouveau code à ton ami.');
       if (already.exists()) return;
       const link = { by: me, code, since: serverTimestamp() };
@@ -2005,6 +2159,7 @@ async function addFriend(fid, code) {
           last: null,
           unread: { [members[0]]: 0, [members[1]]: 0 },
           readAt: { [members[0]]: serverTimestamp(), [members[1]]: serverTimestamp() },
+          ttl: conf.data()?.ttl || LIFE_MAX,
         });
       }
     });
@@ -2110,7 +2265,7 @@ function openNewMessage() {
   };
   input.addEventListener('input', draw);
   s.body.append(
-    S.friends.size > 0 && h('button', { class: 'btn wide', type: 'button', onclick: () => { s.close(); openNewGroup(); } }, icon('people'), 'Nouveau groupe'),
+    S.friends.size > 0 && S.conf.groups && h('button', { class: 'btn wide', type: 'button', onclick: () => { s.close(); openNewGroup(); } }, icon('people'), 'Nouveau groupe'),
     input,
     list,
   );
@@ -2200,19 +2355,21 @@ const isOver = (at, c) => at > 0 && serverNow() >= at + (c?.ttl || LIFE_MAX) * H
 /** Curseur à crans : enregistré quand on le relâche. */
 function lifeSetting(cid, allowed) {
   const now = () => S.convs.get(cid)?.ttl || LIFE_MAX;
-  const range = h('input', { type: 'range', id: 'f-life', min: 0, max: LIVES.length - 1, step: 1, disabled: !allowed });
+  // Seulement les durées permises par l'administrateur, plus celle en cours.
+  const steps = LIVES.filter((x) => S.conf.ttls.includes(x) || x === now());
+  const range = h('input', { type: 'range', id: 'f-life', min: 0, max: Math.max(1, steps.length - 1), step: 1, disabled: !allowed || steps.length < 2 });
   const value = h('output', { for: 'f-life' });
   const show = () => {
-    const label = lifeLabel(LIVES[range.value]);
+    const label = lifeLabel(steps[range.value] || steps[0]);
     value.textContent = label;
     range.setAttribute('aria-valuetext', label);
   };
-  const reset = () => { range.value = String(Math.max(0, LIVES.indexOf(now()))); show(); };
+  const reset = () => { range.value = String(Math.max(0, steps.indexOf(now()))); show(); };
   reset();
   range.addEventListener('input', show);
   range.addEventListener('change', async () => {
-    const wanted = LIVES[range.value];
-    if (wanted === now()) return;
+    const wanted = steps[range.value];
+    if (!wanted || wanted === now()) return;
     if (wanted < now() && !await ask({
       title: `Garder les messages ${lifeLabel(wanted)} ?`,
       text: `Tout ce qui a plus de ${lifeLabel(wanted)} dans cette conversation sera supprimé maintenant, pour tout le monde : messages, photos, vocaux et fichiers, même non lus. C'est définitif.`,
@@ -2229,8 +2386,8 @@ function lifeSetting(cid, allowed) {
   return h('div', { class: 'life' },
     h('div', { class: 'life-head' }, h('label', { for: 'f-life', text: 'Durée de vie des messages' }), value),
     range,
-    h('div', { class: 'life-steps', 'aria-hidden': 'true' }, LIVES.map((x) => h('span', { text: x === LIFE_MAX ? '7 j' : `${x} h` }))),
-    h('p', { class: 'fine', text: `${allowed ? '' : isGroup(cid) ? 'Seul l\'administrateur du groupe peut la changer. ' : ''}Passé ce délai, messages, photos, vocaux et fichiers sont supprimés pour tout le monde, même non lus. 7 jours au maximum.` }));
+    h('div', { class: 'life-steps', 'aria-hidden': 'true' }, steps.map((x) => h('span', { text: x === LIFE_MAX ? '7 j' : `${x} h` }))),
+    h('p', { class: 'fine', text: `${allowed ? '' : isGroup(cid) ? 'Seul l\'administrateur du groupe peut la changer. ' : ''}Passé ce délai, messages, photos, vocaux et fichiers sont supprimés pour tout le monde, même non lus. ${lifeLabel(Math.max(...steps))} au maximum.` }));
 }
 
 const lives = new Map(); // cid → { ttl, next } : prochain message à expirer
@@ -2347,14 +2504,20 @@ async function wipeMessages(cid) {
   }
 }
 
-/** Images, vocaux et morceaux de fichier d'un message. */
+/** Médias d'avant la version 2.0, rangés dans Firestore. Les nouveaux sont sur Google Drive. */
 function mediaOf(cid, id, m) {
+  if (m.deleted || m.file) return [];
   if (hasMedia(m)) return [ref.media(cid, id)];
-  return m.kind === 'file' && !m.deleted ? Array.from({ length: m.n || 0 }, (_, i) => ref.chunk(cid, id, i)) : [];
+  return m.kind === 'file' ? Array.from({ length: m.n || 0 }, (_, i) => ref.chunk(cid, id, i)) : [];
 }
 
 async function eraseDocs(cid, docs) {
-  // Le contenu d'abord, le message ensuite : rien ne reste orphelin si l'app se ferme.
+  // Sur les Drive d'abord : après, plus rien ne dirait au serveur quoi supprimer. S'il
+  // n'y arrive pas, le fichier reste illisible (sa clé part avec le message) et l'app
+  // de son auteur l'enlève au plus tard 7 jours après l'envoi.
+  const remote = docs.filter((d) => d.data().file).map((d) => d.id);
+  if (remote.length) await drive.purge(cid, remote).catch((e) => console.warn('Médias laissés sur Drive pour l\'instant :', e.code || e));
+  // Le contenu, puis le message : rien ne reste orphelin si l'app se ferme.
   for (const targets of [docs.flatMap((d) => mediaOf(cid, d.id, d.data())), docs.map((d) => ref.message(cid, d.id))]) {
     const lots = [];
     for (let i = 0; i < targets.length; i += 5) lots.push(targets.slice(i, i + 5));
@@ -2403,6 +2566,7 @@ function openNewGroup() {
     const ok = await busy(create, async () => {
       requireOnline();
       requireNewRules();
+      if (!S.conf.groups) throw new UserError('La création de groupes est coupée par l\'administrateur.');
       const g = doc(collection(db, 'groups'));
       gid = g.id;
       await setDoc(g, {
@@ -2412,6 +2576,7 @@ function openNewGroup() {
         createdAt: serverTimestamp(),
         last: null,
         readAt: { [S.uid]: serverTimestamp() },
+        ttl: S.conf.ttl,
       });
     });
     if (ok) { s.close(); location.hash = `c/g-${gid}`; }
@@ -2740,7 +2905,10 @@ function readMessage(d) {
     dur: raw.dur || 0,
     wave: raw.wave || '',
     size: raw.size || 0,
-    n: raw.n || 0,
+    n: raw.n || 0, // morceaux, avant la version 2.0
+    file: raw.file || '', // sur le Drive de l'auteur
+    key: raw.key || '',
+    mime: raw.mime || '',
     pending: raw.at === null, // pas encore daté par le serveur
     time: millis(d.data({ serverTimestamps: 'estimate' }).at),
   };
@@ -2807,7 +2975,7 @@ function onInput({ silent = false } = {}) {
   $('btn-send').disabled = !filled;
   $('btn-send').hidden = !filled;
   $('btn-mic').hidden = filled || Boolean(chat?.edit);
-  $('btn-file').hidden = filled || Boolean(chat?.edit);
+  $('btn-file').hidden = filled || Boolean(chat?.edit) || S?.conf.files === false;
   $('btn-heart').hidden = filled || Boolean(chat?.edit);
   const left = MAX.text - input.value.length;
   $('counter').hidden = left > 200;
@@ -2820,13 +2988,9 @@ function onInput({ silent = false } = {}) {
 // ── Envoi ──
 
 /** Écrit le message et l'aperçu de la conversation d'un seul bloc. */
-function commitMessage(cid, message, preview, media, mime, mref = doc(ref.messages(cid))) {
+function commitMessage(cid, message, preview, mref = doc(ref.messages(cid))) {
   const batch = writeBatch(db);
   batch.set(mref, { from: S.uid, text: '', w: 0, h: 0, ...message, likes: {}, deleted: false, at: serverTimestamp() });
-  if (media) {
-    mediaCache.set(mref.id, mediaUrl(media, mime));
-    batch.set(ref.media(cid, mref.id), { from: S.uid, data: media, at: serverTimestamp(), ...(mime && { mime }) });
-  }
   batch.update(ref.conv(cid), {
     last: { id: mref.id, from: S.uid, kind: message.kind, text: preview, at: serverTimestamp() },
     ...(!isGroup(cid) && { [`unread.${otherOf(cid)}`]: increment(1) }),
@@ -2929,19 +3093,19 @@ function sendEdit(text) {
 async function forward(cid, m, targets) {
   requireOnline();
   if (m.kind === 'file') {
-    const blob = new Blob(await loadFile(cid, m));
-    for (const to of targets) await sendFile(to, blob, m.text, { fwd: true });
+    checkFile(m.text, m.size);
+    const bytes = await loadFile(cid, m);
+    await Promise.all(targets.map((to) => sendMedia(to, { kind: 'file', text: m.text, fwd: true }, m.text, bytes)));
     return;
   }
-  let media = null;
-  if (hasMedia(m)) {
-    const snap = await getDoc(ref.media(cid, m.id));
-    if (!snap.exists()) throw new UserError('Ce message n\'est plus disponible.');
-    media = snap.data();
-  }
   const copy = { kind: m.kind, text: m.text, w: m.w, h: m.h, fwd: true, ...(m.kind === 'audio' && { dur: m.dur, wave: m.wave }) };
-  const label = { image: 'Photo', audio: 'Message vocal' }[m.kind] || previewText(m.text);
-  await newRules(Promise.all(targets.map((to) => commitMessage(to, copy, label, media?.data, media?.mime))));
+  if (!hasMedia(m)) {
+    await newRules(Promise.all(targets.map((to) => commitMessage(to, copy, previewText(m.text)))));
+    return;
+  }
+  const { bytes, mime } = await contentOf(cid, m);
+  const label = { image: 'Photo', audio: 'Message vocal' }[m.kind];
+  await Promise.all(targets.map((to) => sendMedia(to, copy, label, bytes, mime)));
 }
 
 /** Conversations où je peux écrire, de la plus récente à la plus ancienne. */
@@ -2975,9 +3139,92 @@ function sendText() {
   onInput({ silent: true });
 }
 
-// ── Fichiers joints (5 Mo au plus) ──
-// Un document Firestore pèse 1 Mio au plus : le fichier part en morceaux, puis le
-// message qui l'annonce. S'il n'y a pas de message, personne ne voit les morceaux.
+// ── Envoi des médias ──
+// Le média part d'abord, chiffré, sur mon Google Drive (drive.js), puis le message qui
+// contient sa clé. En attendant, la bulle est déjà là avec son avancement. Un échec
+// la garde, avec « Réessayer » : l'envoi reprend où il s'était arrêté.
+
+const outbox = new Map(); // id du futur message → envoi en cours ou en échec
+let sending = Promise.resolve(); // un envoi à la fois : les photos arrivent dans l'ordre
+
+function sendMedia(cid, message, preview, bytes, mime = '') {
+  const id = doc(ref.messages(cid)).id;
+  const job = { id, cid, uid: S.uid, message, preview, bytes, mime, size: bytes.length, state: 'wait', done: 0, error: '', time: serverNow() };
+  outbox.set(id, job);
+  if (message.kind !== 'file') mediaCache.set(id, blobUrl(bytes, mime));
+  if (chat?.cid === cid) chat.pinned = true;
+  render();
+  return queueJob(job);
+}
+
+function queueJob(job) {
+  job.state = 'wait';
+  job.stopped = false;
+  render();
+  const run = sending.then(() => runJob(job));
+  sending = run.catch(() => {});
+  return run;
+}
+
+async function runJob(job) {
+  if (outbox.get(job.id) !== job) return; // annulé avant son tour
+  const same = () => S?.uid === job.uid;
+  try {
+    if (!same()) throw new UserError('VibeChat s\'est fermé pendant l\'envoi.');
+    requireOnline();
+    job.state = 'sending';
+    render();
+    const { file, key } = await drive.send(job, (x) => { job.done = x; paintJob(job); });
+    if (job.stopped || !same()) throw new drive.DriveError('stopped');
+    const message = { ...job.message, file, key, size: job.size, ...(job.mime && job.message.kind === 'audio' && { mime: job.mime }) };
+    await within(20_000, commitMessage(job.cid, message, job.preview, ref.message(job.cid, job.id)));
+    outbox.delete(job.id);
+    render();
+  } catch (e) {
+    if (job.stopped) { discardJob(job); return; }
+    // Réponse perdue en route, mais message bien arrivé : il ne faut pas l'envoyer deux fois.
+    if (job.file && same() && await getDocFromServer(ref.message(job.cid, job.id)).then((d) => d.exists(), () => false)) {
+      outbox.delete(job.id);
+      render();
+      return;
+    }
+    job.state = 'failed';
+    job.passing = e.passing === true;
+    job.error = e.code === 'permission-denied' ? 'Refusé par le serveur : vous n\'êtes plus en contact, ou ce type d\'envoi n\'est pas permis.' : explain(e);
+    if (!(e instanceof UserError)) console.error(e);
+    if (e.needsUser && same()) dropSession(e);
+    else if (S) { render(); if (chat?.cid !== job.cid) toast(`Un envoi a échoué. ${job.error}`, 'error'); }
+  }
+}
+
+/** Retire un envoi, et ce qui en est déjà parti. */
+function discardJob(job) {
+  job.stopped = true;
+  if (job.abort) job.abort();
+  outbox.delete(job.id);
+  if (job.file) drive.remove(job.file).catch((e) => console.warn('Envoi annulé non retiré du Drive :', e.code || e));
+  render();
+}
+
+function paintJob(job) {
+  const bar = $('msgs').querySelector(`[data-id="${job.id}"] progress`);
+  if (bar) bar.value = job.done;
+}
+
+/** Les envois d'une conversation, sous la forme de messages à afficher. */
+function pendingMedia(cid) {
+  return [...outbox.values()].filter((j) => j.cid === cid && j.uid === S.uid && !chat.msgs.has(j.id)).map((j) => ({
+    id: j.id, from: S.uid, kind: j.message.kind, text: j.message.text || '', w: j.message.w || 0, h: j.message.h || 0, deleted: false, likes: [], reactions: new Map(),
+    edited: false, fwd: j.message.fwd === true, once: j.message.once || '', reply: j.message.reply || '', dur: j.message.dur || 0, wave: j.message.wave || '',
+    size: j.size, n: 0, file: '', key: '', mime: j.mime, pending: true, time: j.time, job: j,
+  }));
+}
+
+// Réseau revenu : ce qui a échoué à cause de lui repart.
+window.addEventListener('online', () => { if (S) for (const j of outbox.values()) if (j.state === 'failed' && j.passing) queueJob(j); });
+window.addEventListener('beforeunload', (e) => { if ([...outbox.values()].some((j) => j.state !== 'failed')) e.preventDefault(); });
+
+// ── Fichiers joints ──
 
 const sizeLabel = (bytes) => (bytes >= 1_048_576
   ? `${(bytes / 1_048_576).toFixed(1).replace('.', ',')} Mo`
@@ -2995,7 +3242,7 @@ const UPLOADS = 'vibechat-uploads';
 const readUploads = () => { try { return JSON.parse(localStorage.getItem(UPLOADS) || '[]'); } catch { return []; } };
 const keepUploads = (list) => { try { localStorage.setItem(UPLOADS, JSON.stringify(list.slice(-20))); } catch { /* stockage bloqué */ } };
 
-/** Envoi coupé net la dernière fois : ses morceaux sont retirés de la base. */
+/** Envoi coupé net par la version 1.5 : ses morceaux sont retirés de la base. */
 async function clearUploads() {
   const { uid } = S;
   for (const u of readUploads()) {
@@ -3010,82 +3257,58 @@ async function clearUploads() {
 
 const dropChunks = (cid, id, n) => Promise.all(Array.from({ length: n }, (_, i) => deleteDoc(ref.chunk(cid, id, i))));
 
-let upload = null; // { cid, name, done, stopped }
-
-function paintUpload() {
-  const here = Boolean(upload && chat?.cid === upload.cid);
-  $('upload-bar').hidden = !here;
-  if (!here) return;
-  $('upload-text').textContent = `Envoi de ${upload.name}`;
-  $('upload-progress').value = upload.done;
+/** Mêmes limites que dans les règles, avec une explication. */
+function fileProblem(name, size) {
+  const { files, fileMax, blocked } = S.conf;
+  const ext = name.toLowerCase().split('.').pop();
+  if (!files) return 'L\'envoi de fichiers est coupé par l\'administrateur.';
+  if (!size) return `« ${name} » est vide, ou c'est un dossier.`;
+  if (size > fileMax * 1_048_576) return `« ${name} » pèse ${sizeLabel(size)}. La limite est de ${fileMax} Mo par fichier.`;
+  if (blocked.includes(ext)) return `Les fichiers .${ext} ne sont pas acceptés.`;
+  return '';
 }
 
-async function sendFile(cid, blob, name, extra = {}) {
-  const mref = doc(ref.messages(cid));
-  const n = Math.ceil(blob.size / CHUNK);
-  const job = upload;
-  keepUploads([...readUploads(), { uid: S.uid, cid, id: mref.id, n, at: Date.now() }]);
-  try {
-    for (let i = 0; i < n; i += 1) {
-      if (job?.stopped) throw new UserError('Envoi annulé.');
-      const bytes = new Uint8Array(await blob.slice(i * CHUNK, (i + 1) * CHUNK).arrayBuffer());
-      await newRules(setDoc(ref.chunk(cid, mref.id, i), { from: S.uid, data: Bytes.fromUint8Array(bytes), at: serverTimestamp() }));
-      if (job) { job.done = (i + 1) / n; paintUpload(); }
-    }
-    if (job?.stopped) throw new UserError('Envoi annulé.');
-    await newRules(commitMessage(cid, { kind: 'file', text: name, size: blob.size, n, ...extra }, name, null, null, mref));
-  } catch (e) {
-    await dropChunks(cid, mref.id, n).catch((x) => console.warn('Morceaux non retirés :', x.code || x));
-    throw e;
-  } finally {
-    keepUploads(readUploads().filter((x) => x.id !== mref.id));
-  }
+function checkFile(name, size) {
+  const problem = fileProblem(name, size);
+  if (problem) throw new UserError(problem);
 }
 
 /** Fichiers choisis, collés ou déposés : on vérifie, on confirme, on envoie. */
 function pickFiles(files) {
   if (!chat || !files.length) return;
   if (!canWrite()) { toast(CLOSED, 'error'); return; }
-  if (upload) { toast('Un envoi est déjà en cours. Attends qu\'il se termine.', 'error'); return; }
   const { cid } = chat;
-  const good = files.filter((f) => f.size > 0 && f.size <= MAX.doc).slice(0, MAX.docs);
-  const bad = files.filter((f) => f.size > MAX.doc);
-  if (!good.length) {
-    toast(bad.length ? `« ${cleanName(bad[0].name)} » pèse ${sizeLabel(bad[0].size)}. La limite est de 5 Mo par fichier.` : 'Ce fichier est vide, ou c\'est un dossier.', 'error');
-    return;
-  }
+  const problems = files.map((f) => fileProblem(cleanName(f.name), f.size)).filter(Boolean);
+  const good = files.filter((f) => !fileProblem(cleanName(f.name), f.size)).slice(0, MAX.docs);
+  if (!good.length) { toast(problems[0], 'error'); return; }
   const s = sheet(good.length > 1 ? 'Envoyer ces fichiers ?' : 'Envoyer ce fichier ?');
   const send = async () => {
     s.close();
     for (const [i, file] of good.entries()) {
       const name = cleanName(file.name);
-      const job = { cid, name, done: 0, stopped: false };
-      upload = job;
-      paintUpload();
       try {
-        requireOnline();
-        await sendFile(cid, file, name, i === 0 && chat?.cid === cid ? takeReply() : {});
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (!S) return;
+        sendMedia(cid, { kind: 'file', text: name, ...(i === 0 && chat?.cid === cid ? takeReply() : {}) }, name, bytes);
       } catch (e) {
-        if (!(e instanceof UserError)) console.error(e);
-        toast(job.stopped ? 'Envoi annulé' : `« ${name} » n'est pas parti. ${explain(e)}`, job.stopped ? '' : 'error');
-        break;
-      } finally {
-        upload = null;
-        paintUpload();
+        console.error(e);
+        toast(`« ${name} » n'a pas pu être lu.`, 'error');
       }
     }
   };
   s.body.append(
     h('div', { class: 'files' }, good.map((f) => h('div', { class: 'file' }, h('span', { class: 'file-type' }, icon('file')), h('span', {}, h('b', { text: cleanName(f.name) }), h('span', { class: 'fine', text: sizeLabel(f.size) }))))),
-    bad.length ? h('p', { class: 'notice error', text: `${bad.length > 1 ? `${bad.length} fichiers dépassent` : `« ${cleanName(bad[0].name)} » dépasse`} 5 Mo et ne ${bad.length > 1 ? 'partiront' : 'partira'} pas.` }) : '',
-    h('p', { class: 'fine', text: `5 Mo au plus par fichier. Supprimé au bout de ${lifeLabel(S.convs.get(cid)?.ttl || LIFE_MAX)}, comme les messages.` }),
+    problems.length ? h('p', { class: 'notice error', text: problems.length > 1 ? `${problems.length} fichiers ne partiront pas. ${problems[0]}` : problems[0] }) : '',
+    h('p', { class: 'fine', text: `${S.conf.fileMax} Mo au plus par fichier. Rangé chiffré sur ton Google Drive, et supprimé au bout de ${lifeLabel(S.convs.get(cid)?.ttl || LIFE_MAX)}, comme les messages.` }),
     h('div', { class: 'stack' },
       h('button', { class: 'btn primary wide', type: 'button', text: good.length > 1 ? `Envoyer ${good.length} fichiers` : 'Envoyer', onclick: send }),
       h('button', { class: 'btn wide', type: 'button', text: 'Annuler', onclick: s.close })));
 }
 
-/** Rassemble les morceaux d'un fichier reçu. */
+/** Contenu d'un fichier reçu. */
 async function loadFile(cid, m, onProgress) {
+  if (m.file) return drive.read(cid, m, onProgress);
+  // Avant la version 2.0 : en morceaux dans Firestore.
   const parts = [];
   for (let i = 0; i < m.n; i += 1) {
     let snap = await getDocFromCache(ref.chunk(cid, m.id, i)).catch(() => null);
@@ -3094,12 +3317,12 @@ async function loadFile(cid, m, onProgress) {
     parts.push(snap.data().data.toUint8Array());
     if (onProgress) onProgress((i + 1) / m.n);
   }
-  return parts;
+  return new Uint8Array(await new Blob(parts).arrayBuffer());
 }
 
 function openFile(id) {
   const m = chat?.msgs.get(id);
-  if (!m || m.kind !== 'file' || m.deleted) return;
+  if (!m || m.kind !== 'file' || m.deleted || m.job) return;
   const { cid } = chat;
   let url = '';
   const s = sheet('Fichier', { onClose: () => { if (url) setTimeout(() => URL.revokeObjectURL(url), 60_000); } });
@@ -3109,12 +3332,12 @@ function openFile(id) {
     h('div', { class: 'file big' }, h('span', { class: 'file-type' }, icon('file')), h('span', {}, h('b', { text: cleanName(m.text) }), h('span', { class: 'fine', text: sizeLabel(m.size) }))),
     actions,
     h('p', { class: 'fine', text: 'N\'ouvre que les fichiers que tu attendais.' }));
-  loadFile(cid, m, (x) => { bar.value = x; }).then((parts) => {
+  loadFile(cid, m, (x) => { bar.value = x; }).then((bytes) => {
     const name = cleanName(m.text);
     const pdf = /\.pdf$/i.test(name);
     // Jamais un type que le navigateur exécuterait sur le site (HTML, SVG).
     const type = pdf ? 'application/pdf' : 'application/octet-stream';
-    const blob = new Blob(parts, { type });
+    const blob = new Blob([bytes], { type });
     url = URL.createObjectURL(blob);
     const shared = new File([blob], name, { type });
     const canShare = isIos && navigator.canShare?.({ files: [shared] });
@@ -3159,15 +3382,10 @@ async function pickImages(files) {
     type: 'button',
     onclick: () => {
       s.close();
-      if (once.checked && S.oldRules) { toast(NEED_RULES, 'error'); return; }
       images.forEach((image, i) => {
         const reply = i === 0 && chat?.cid === cid ? takeReply() : {};
         const message = { kind: 'image', w: image.w, h: image.h, ...reply, ...(once.checked && { once: 'new' }) };
-        const sent = commitMessage(cid, message, 'Photo', image.data);
-        (once.checked ? newRules(sent) : sent).catch((e) => {
-          console.error(e);
-          toast(`Photo non envoyée. ${explain(e)}`, 'error');
-        });
+        sendMedia(cid, message, 'Photo', Uint8Array.from(atob(image.data), (c) => c.charCodeAt(0)), 'image/jpeg');
       });
     },
   });
@@ -3283,7 +3501,6 @@ function explainDevice(e, what) {
 async function startVoice() {
   if (!chat || rec) return;
   if (!canWrite()) { toast(CLOSED, 'error'); return; }
-  if (S.oldRules) { toast('Les vocaux attendent la publication des nouvelles règles Firestore.', 'error'); return; }
   if (calls?.active()) { toast('Termine l\'appel avant d\'enregistrer un vocal.', 'error'); return; }
   if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
     toast('Ton navigateur ne sait pas enregistrer de vocal. Mets-le à jour, puis réessaie.', 'error');
@@ -3313,7 +3530,7 @@ async function startVoice() {
     mine.timer = setInterval(() => {
       mine.dur = Date.now() - mine.from;
       mine.levels.push(level());
-      if (mine.dur >= MAX.voice) holdVoice('Deux minutes au plus. Tu peux envoyer ce vocal.');
+      if (mine.dur >= S.conf.voiceMax * 1000) holdVoice(`${durationLabel(S.conf.voiceMax * 1000)} au plus. Tu peux envoyer ce vocal.`);
       paintRecorder();
     }, 100);
     paintRecorder();
@@ -3383,16 +3600,12 @@ async function sendVoice() {
   try {
     await within(5000, r.stopped);
     const mime = VOICE_MIMES.find((m) => (r.recorder.mimeType || r.chunks[0]?.type || '').startsWith(m)) || 'audio/mp4';
-    const data = await toBase64(new Blob(r.chunks, { type: mime }));
-    if (!data) throw new UserError('Le vocal est vide. Vérifie le micro, puis réessaie.');
-    if (data.length > 900_000) throw new UserError('Ce vocal est trop lourd. Enregistre-le en deux fois.');
+    const bytes = new Uint8Array(await new Blob(r.chunks).arrayBuffer());
+    if (!bytes.length) throw new UserError('Le vocal est vide. Vérifie le micro, puis réessaie.');
     if (rec !== r || !S) return;
     rec = null;
     const reply = chat?.cid === r.cid ? takeReply() : {};
-    commitMessage(r.cid, { kind: 'audio', dur: Math.min(180_000, Math.round(r.dur)), wave: waveOf(r.levels), ...reply }, 'Message vocal', data, mime).catch((e) => {
-      console.error(e);
-      toast(`Vocal non envoyé. ${explain(e)}`, 'error');
-    });
+    sendMedia(r.cid, { kind: 'audio', dur: Math.min(S.conf.voiceMax * 1000, Math.round(r.dur)), wave: waveOf(r.levels), ...reply }, 'Message vocal', bytes, mime);
   } catch (e) {
     if (rec === r) rec = null;
     toast(explain(e), 'error');
@@ -3410,15 +3623,6 @@ function waveOf(levels) {
     const b = Math.max(a + 1, Math.floor(((i + 1) * levels.length) / bars));
     return Math.round((Math.max(...levels.slice(a, b)) / top) * 9);
   }).join('');
-}
-
-function toBase64(blob) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result.slice(reader.result.indexOf(',') + 1));
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(blob);
-  });
 }
 
 function paintRecorder() {
@@ -3566,6 +3770,7 @@ function openReactions(id) {
 
 async function deleteMessage(cid, id) {
   requireOnline();
+  let file = '';
   await runTransaction(db, async (tx) => {
     const conv = await tx.get(ref.conv(cid));
     const msg = await tx.get(ref.message(cid, id));
@@ -3575,11 +3780,15 @@ async function deleteMessage(cid, id) {
     if ('reply' in old) gone.reply = '';
     if ('dur' in old) gone.dur = 0;
     if ('wave' in old) gone.wave = '';
-    if ('size' in old) { gone.size = 0; gone.n = 0; }
+    if ('size' in old) gone.size = 0;
+    if ('n' in old) gone.n = 0;
+    if (old.file) { gone.file = ''; gone.key = ''; file = old.file; }
     tx.update(ref.message(cid, id), gone);
     for (const part of mediaOf(cid, id, old)) tx.delete(part);
     if (conv.data().last?.id === id) tx.update(ref.conv(cid), { 'last.kind': 'deleted', 'last.text': '' });
   });
+  // La clé est effacée : le fichier est déjà illisible. S'il reste, le ménage quotidien l'enlève.
+  if (file) drive.remove(file).catch((e) => console.warn('Média pas encore retiré du Drive :', e.code || e));
 }
 
 /** Appui long : la bulle reste en place, réactions au-dessus, actions en dessous. */
@@ -3634,13 +3843,21 @@ function openMessageMenu(id) {
 
 // ── Images reçues : chargées quand elles approchent de l'écran ──// ── Images reçues : chargées quand elles approchent de l'écran ──
 
-const mediaCache = new Map(); // id du message → adresse data: (image) ou blob: (vocal)
+const mediaCache = new Map(); // id du message → adresse blob: (ou data: pour une ancienne image)
 
-/** Une image est une adresse data:, un vocal un blob: (Safari lit mal l'audio en data:). */
-function mediaUrl(data, mime) {
-  if (!mime) return `data:image/jpeg;base64,${data}`;
-  const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
-  return URL.createObjectURL(new Blob([bytes], { type: VOICE_MIMES.includes(mime) ? mime : 'audio/mp4' }));
+const blobUrl = (bytes, mime) => URL.createObjectURL(new Blob([bytes], { type: mime === 'image/jpeg' || VOICE_MIMES.includes(mime) ? mime : 'audio/mp4' }));
+
+/** Contenu en clair d'une photo ou d'un vocal, d'où qu'il vienne. */
+async function contentOf(cid, m) {
+  if (m.job) return { bytes: m.job.bytes, mime: m.job.mime };
+  const mime = m.kind === 'image' ? 'image/jpeg' : m.mime || 'audio/mp4';
+  if (m.file) return { bytes: await drive.read(cid, m), mime };
+  // Avant la version 2.0 : dans Firestore, jusqu'à expiration.
+  let snap = await getDocFromCache(ref.media(cid, m.id)).catch(() => null);
+  if (!snap || !snap.exists()) snap = await getDoc(ref.media(cid, m.id));
+  if (!snap.exists()) throw new UserError('Ce média n\'est plus disponible.');
+  const old = snap.data();
+  return { bytes: Uint8Array.from(atob(old.data), (c) => c.charCodeAt(0)), mime: old.mime || mime };
 }
 
 function forgetMedia() {
@@ -3657,15 +3874,28 @@ const mediaWatcher = new IntersectionObserver((entries) => {
   }
 }, { root: $('msgs'), rootMargin: '800px 0px' });
 
+async function messageOf(cid, id) {
+  const known = chat?.cid === cid && (chat.msgs.get(id) || pendingMedia(cid).find((m) => m.id === id));
+  if (known) return known;
+  let d = await getDocFromCache(ref.message(cid, id)).catch(() => null);
+  if (!d?.exists()) d = await getDoc(ref.message(cid, id));
+  if (!d.exists()) throw new UserError('Ce message n\'est plus disponible.');
+  return readMessage(d);
+}
+
+const loading = new Map(); // id → chargement en cours, partagé
+
 async function loadMedia(cid, id) {
   if (mediaCache.has(id)) return mediaCache.get(id);
-  let snap = await getDocFromCache(ref.media(cid, id)).catch(() => null);
-  if (!snap || !snap.exists()) snap = await getDoc(ref.media(cid, id));
-  if (!snap.exists()) return '';
-  if (mediaCache.has(id)) return mediaCache.get(id); // chargé entre-temps
-  const src = mediaUrl(snap.data().data, snap.data().mime);
-  if (chat?.cid === cid) mediaCache.set(id, src);
-  return src;
+  if (!loading.has(id)) {
+    loading.set(id, messageOf(cid, id).then((m) => contentOf(cid, m)).then(({ bytes, mime }) => {
+      if (mediaCache.has(id)) return mediaCache.get(id); // chargé entre-temps
+      const src = blobUrl(bytes, mime);
+      if (chat?.cid === cid) mediaCache.set(id, src);
+      return src;
+    }).finally(() => loading.delete(id)));
+  }
+  return loading.get(id);
 }
 
 async function showMedia(frame) {
@@ -3673,13 +3903,16 @@ async function showMedia(frame) {
   try {
     const src = await loadMedia(cid, mid);
     if (!src) throw new UserError('Photo indisponible');
+    if (!frame.isConnected) return;
     frame.replaceChildren(h('img', { src, alt: 'Photo', draggable: 'false' }));
   } catch (e) {
     if (!(e instanceof UserError)) console.warn('Photo non chargée :', e.code || e);
+    // Disparue pour de bon, ou simple panne : ce n'est pas la même chose à lire.
+    const lost = ['gone', 'corrupt'].includes(e.code);
     frame.replaceChildren(h('button', {
       class: 'retry',
       type: 'button',
-      text: 'Photo non chargée. Réessayer',
+      text: lost ? 'Photo plus disponible' : e.code === 'owner' ? 'Drive de l\'expéditeur déconnecté. Réessayer' : 'Photo non chargée. Réessayer',
       onclick: () => { frame.replaceChildren(); showMedia(frame); },
     }));
   }
@@ -3716,10 +3949,11 @@ async function openOnce(m) {
     if (!src) throw new UserError('Cette photo n\'est plus disponible.');
     extras.openViewer(cid, [{ id: m.id, from: m.from, time: m.time }], m.id, { once: true });
     const batch = writeBatch(db);
-    batch.update(ref.message(cid, m.id), { once: 'seen' });
-    batch.delete(ref.media(cid, m.id));
+    batch.update(ref.message(cid, m.id), { once: 'seen', ...(m.file && { key: '' }) });
+    if (!m.file) batch.delete(ref.media(cid, m.id));
     await batch.commit();
     mediaCache.delete(m.id);
+    if (m.file) drive.purge(cid, [m.id]).catch((e) => console.warn('Photo vue pas encore retirée du Drive :', e.code || e));
   } catch (e) {
     if (!(e instanceof UserError)) console.error(e);
     toast(explain(e), 'error');
@@ -3747,13 +3981,14 @@ function renderChat() {
   const status = !friend ? '' : typing ? typingLabel() : idle;
   if ($('chat-status').textContent !== status) $('chat-status').textContent = status;
   $('chat-status').classList.toggle('on', friend && (typing || (!group && isOnline(other))));
-  for (const id of ['btn-call', 'btn-video']) $(id).hidden = group || !friend || !calls;
+  for (const id of ['btn-call', 'btn-video']) $(id).hidden = group || !friend || !calls || !S.conf.calls;
+  if (!S.conf.files) $('btn-file').hidden = true;
+  else if (!$('input').value.trim() && !chat.edit) $('btn-file').hidden = false;
   const short = conv && conv.ttl < LIFE_MAX;
   $('eph-bar').hidden = !conv?.eph && !short;
   $('eph-text').textContent = conv?.eph
     ? 'Chat éphémère : tout s\'efface quand vous êtes partis tous les deux.'
     : `Les messages s'effacent au bout de ${lifeLabel(conv?.ttl || LIFE_MAX)}.`;
-  paintUpload();
 
   const closed = group ? S.ready.convs && !conv && chat.wasIn : S.ready.friends && !friend;
   $('chat-closed').hidden = !closed;
@@ -3776,7 +4011,7 @@ function renderChat() {
 function sortedMessages() {
   // Les messages en cours d'envoi restent en bas, même si l'horloge retarde.
   const conv = S.convs.get(chat.cid);
-  return [...chat.msgs.values()].filter((m) => m.pending || !isOver(m.time, conv)).sort((a, b) => (Number(a.pending) - Number(b.pending)) || (a.time - b.time) || (a.id < b.id ? -1 : 1));
+  return [...chat.msgs.values(), ...pendingMedia(chat.cid)].filter((m) => m.pending || !isOver(m.time, conv)).sort((a, b) => (Number(a.pending) - Number(b.pending)) || (a.time - b.time) || (a.id < b.id ? -1 : 1));
 }
 
 function renderMessages() {
@@ -3817,7 +4052,7 @@ function renderMessages() {
     const last = apart(m, next) || next.from !== m.from;
     items.push({
       key: m.id,
-      sig: `${m.kind}|${m.deleted}|${m.reply}|${m.once}|${m.edited ? m.text : ''}`,
+      sig: `${m.kind}|${m.deleted}|${m.reply}|${m.once}|${m.edited ? m.text : ''}|${m.job ? `${m.job.state}${m.job.error}` : ''}`,
       make: () => messageEl(m),
       patch: (el) => patchMessage(el, m, first, last),
     });
@@ -3825,7 +4060,7 @@ function renderMessages() {
 
   const latest = list[list.length - 1];
   if (latest && latest.from === S.uid && !latest.deleted) {
-    const label = latest.pending ? 'Envoi…' : receiptOf(latest);
+    const label = latest.job?.state === 'failed' ? 'Non envoyé' : latest.pending ? 'Envoi…' : receiptOf(latest);
     items.push({ key: '~status', sig: label, make: () => h('p', { class: 'receipt', text: label }) });
   }
   if (chat.typers.length && canWrite()) {
@@ -3927,9 +4162,17 @@ function messageEl(m) {
       chat.group && !mine && h('span', { class: 'msg-name' }),
       tag && h('span', { class: 'msg-tag', text: tag }),
       !m.deleted && m.reply && h('button', { class: 'quote', type: 'button', 'aria-label': 'Aller au message cité' }, h('b'), h('span')),
-      h('div', { class: 'bubble-in' }, bubble, h('button', { class: 'likes', type: 'button', hidden: true }))),
-    !m.deleted && h('button', { class: 'msg-more', type: 'button', 'aria-label': 'Options du message' }, icon('dots')),
+      h('div', { class: 'bubble-in' }, bubble, h('button', { class: 'likes', type: 'button', hidden: true })),
+      m.job && jobEl(m.job)),
+    !m.deleted && !m.job && h('button', { class: 'msg-more', type: 'button', 'aria-label': 'Options du message' }, icon('dots')),
     h('time', { class: 'msg-at', 'aria-hidden': 'true' }));
+}
+
+/** Avancement d'un envoi, ou raison de son échec. */
+function jobEl(job) {
+  const drop = h('button', { type: 'button', text: job.state === 'failed' ? 'Supprimer' : 'Annuler', onclick: () => discardJob(job) });
+  if (job.state !== 'failed') return h('div', { class: 'job' }, h('progress', { max: 1, value: job.done, 'aria-label': 'Envoi' }), drop);
+  return h('div', { class: 'job failed' }, h('span', { text: job.error }), h('button', { type: 'button', text: 'Réessayer', onclick: () => { queueJob(job); } }), drop);
 }
 
 function patchMessage(el, m, first, last) {
@@ -4281,7 +4524,7 @@ function setupStaticUi() {
   $('chat-info').append(icon('dots'));
   $('btn-image').append(icon('camera'));
   $('btn-file').append(icon('clip'));
-  $('upload-stop').append(icon('close'));
+
   $('btn-heart').append(icon('heart'));
   $('btn-emoji').append(icon('smile'));
   for (const [id, name] of [['chat-search-close', 'close'], ['chat-search-up', 'back'], ['chat-search-down', 'back']]) $(id).append(icon(name));
@@ -4313,6 +4556,10 @@ function setupStaticUi() {
   $('btn-share').addEventListener('click', shareCode);
   $('btn-regen').addEventListener('click', regenerateCode);
   $('btn-blocked').addEventListener('click', openBlocked);
+  $('drive-connect').addEventListener('click', connectDrive);
+  $('drive-retry').addEventListener('click', () => startSession(driveUser));
+  $('drive-logout').addEventListener('click', logout);
+  $('btn-drive').addEventListener('click', (e) => unlinkDrive(e.currentTarget));
   $('btn-admin').addEventListener('click', () => { if (admin) admin.open(); });
   $('f-notif').addEventListener('change', toggleNotifications);
 
@@ -4382,7 +4629,6 @@ function setupStaticUi() {
   $('btn-video').addEventListener('click', () => startCall('video'));
   $('btn-image').addEventListener('click', () => $('file-image').click());
   $('btn-file').addEventListener('click', () => $('file-doc').click());
-  $('upload-stop').addEventListener('click', () => { if (upload) upload.stopped = true; });
   $('call-bar').addEventListener('click', () => { if (calls) calls.takeOver(); });
   $('composer').addEventListener('submit', (e) => { e.preventDefault(); sendText(); });
   // Garder le clavier ouvert quand on touche le bouton d'envoi.
@@ -4455,7 +4701,9 @@ async function loadAdmin(uid) {
     if (S?.uid !== uid) return;
     admin = module.createAdmin({
       h, ref, toast, busy, ask, sheet, explain, norm, reconcile, skeleton, emptyItem, avatar, avatarSig, copyText,
-      listen, stop, render, setDoc, deleteDoc, getDoc, getDocs, serverTimestamp, serverNow, millis, requireOnline,
+      listen, stop, render, writeBatch: () => writeBatch(db), getDoc, getDocs, serverTimestamp, UserError, lifeLabel, LIVES,
+      server: drive.admin, conf: () => S?.conf || DEFAULT_CONF,
+       serverNow, millis, requireOnline,
       fDate: fDateYear,
       me: () => S?.uid,
       learn: (id, profile) => { if (S && !subs.has(`user:${id}`)) S.people.set(id, profile); },
@@ -4542,6 +4790,7 @@ function startCall(kind) {
   try {
     requireOnline();
     requireNewRules();
+    if (!S.conf.calls) throw new UserError('Les appels sont coupés par l\'administrateur.');
     calls.start(chat.cid, chat.other, kind, S.convs.get(chat.cid));
   } catch (e) {
     toast(explain(e), 'error');
