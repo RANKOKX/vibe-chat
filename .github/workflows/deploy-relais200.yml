@@ -1,0 +1,31 @@
+name: deploy-relais200
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/deploy-relais200.yml]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  relais:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/checkout@v4
+        with:
+          ref: vibe200
+          path: _vibe200
+      - name: Copy relais folder from vibe200 to main
+        run: |
+          set -e
+          mkdir -p relais
+          cp -a _vibe200/relais/. relais/
+          rm -rf _vibe200 .github/workflows/deploy-relais200.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then echo "No changes."; exit 0; fi
+          git commit -m "Relais VibeChat 2.0.0 (Drive)"
+          git push origin main
