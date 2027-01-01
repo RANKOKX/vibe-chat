@@ -17,6 +17,7 @@
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="stylesheet" href="style.css">
 <link rel="modulepreload" href="firebase.js">
+<link rel="modulepreload" href="drive.js">
 <link rel="modulepreload" href="https://www.gstatic.com/firebasejs/13.5.1/firebase-app.js">
 <link rel="modulepreload" href="https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js">
 <link rel="modulepreload" href="https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js">
@@ -72,6 +73,13 @@
       get('splash-text').textContent = 'Connexion…';
       known = true;
     }
+    // Retour du serveur après l'autorisation Google Drive : #drive=ok, ou la raison du refus.
+    var drive = /^drive=([a-z]{1,20})$/.exec(hash);
+    if (drive) {
+      window.vibeDrive = drive[1];
+      history.replaceState(null, '', location.pathname);
+      known = true;
+    }
     if (known) { get('splash').hidden = false; get('login').hidden = true; }
 
     // app.js met window.vibeReady à vrai dès qu'il prend la main.
@@ -98,6 +106,28 @@
   })();
 </script>
 
+<!-- Google Drive obligatoire : seul écran accessible tant que le Drive n'est pas vérifié -->
+<main id="drive" class="screen" hidden>
+  <img src="icon.svg" alt="" width="84" height="84" class="logo">
+  <h1>Connectez votre Drive</h1>
+  <p id="drive-wait" role="status"><span class="spin" aria-hidden="true"></span><span id="drive-wait-text">Vérification de ton Google Drive…</span></p>
+  <div id="drive-why" class="drive-why" hidden>
+    <p>VibeChat range les photos, vocaux et fichiers que tu envoies sur ton propre Google Drive, chiffrés.</p>
+    <ul>
+      <li>VibeChat ne voit que les fichiers qu'il crée, jamais le reste de ton Drive.</li>
+      <li>Sur la page de Google, laisse la case «&nbsp;Google Drive&nbsp;» cochée.</li>
+      <li>Tu ne le fais qu'une fois, sauf si Google annule l'autorisation.</li>
+    </ul>
+  </div>
+  <p id="drive-error" class="notice error" role="alert" hidden></p>
+  <div class="stack">
+    <button id="drive-connect" class="btn primary wide" type="button" hidden>Connecter mon Google Drive</button>
+    <button id="drive-retry" class="btn primary wide" type="button" hidden>Réessayer</button>
+    <button id="drive-logout" class="btn wide" type="button">Se déconnecter</button>
+  </div>
+  <p id="drive-who" class="fine"></p>
+</main>
+
 <!-- Blocage : configuration absente, règles non publiées, réseau coupé… -->
 <main id="fatal" class="screen" hidden>
   <img src="icon.svg" alt="" width="84" height="84" class="logo">
@@ -112,6 +142,8 @@
 <!-- Application -->
 <div id="app" hidden>
   <div id="offline" role="status" hidden>Hors connexion. Tes messages partiront au retour du réseau.</div>
+
+  <p id="notice" class="top-notice" role="status" hidden></p>
 
   <button id="call-bar" type="button" hidden><span id="call-bar-text"></span><b>Continuer ici</b></button>
 
@@ -195,6 +227,14 @@
               <input id="f-read" type="checkbox" role="switch">
             </label>
 
+            <div class="switch">
+              <span>
+                <strong>Google Drive</strong>
+                <span id="drive-text" class="fine"></span>
+              </span>
+              <button id="btn-drive" class="btn" type="button">Déconnecter</button>
+            </div>
+
             <h3>Mes contacts</h3>
             <div id="me-contacts" class="list"></div>
 
@@ -261,14 +301,6 @@
             <span id="reply-text"></span>
           </div>
           <button id="reply-close" class="icon-btn" type="button" aria-label="Annuler la réponse"></button>
-        </div>
-
-        <div id="upload-bar" class="upload-bar" hidden>
-          <div>
-            <span id="upload-text"></span>
-            <progress id="upload-progress" max="1" value="0" aria-label="Envoi du fichier"></progress>
-          </div>
-          <button id="upload-stop" class="icon-btn" type="button" aria-label="Annuler l'envoi"></button>
         </div>
 
         <div id="recorder" class="recorder" role="group" aria-label="Enregistrement d'un vocal" hidden>

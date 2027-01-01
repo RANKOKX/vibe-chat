@@ -5,12 +5,12 @@
 //
 // À chaque publication, augmente VERSION : l'ancien cache est supprimé.
 
-const VERSION = '1.5.0';
+const VERSION = '2.0.0';
 const CACHE = `vibechat-${VERSION}`;
 const SDK = 'https://www.gstatic.com/firebasejs/13.5.1/';
 
 const SHELL = [
-  './', './index.html', './style.css', './app.js', './calls.js', './push.js', './admin.js', './extras.js', './firebase.js',
+  './', './index.html', './style.css', './app.js', './calls.js', './push.js', './admin.js', './extras.js', './firebase.js', './drive.js',
   './manifest.webmanifest', './icon.svg', './icon-192.png', './icon-512.png',
   './apple-touch-icon.png',
 ];
