@@ -13,7 +13,7 @@ import {
 } from './firebase.js';
 import { createDrive } from './drive.js';
 
-const VERSION = '2.0.0';
+const VERSION = '2.0.1';
 
 const MAX = {
   name: 40,
