@@ -91,9 +91,9 @@ export function createCalls(app) {
     c.pipBtn.hidden = !seen || !canFloat(c);
     c.fitBtn.hidden = !seen;
     c.hint.textContent = c.lostAt ? '' : [
-      c.peerHidden && 'En arrière-plan',
-      c.peerMic === false && 'Micro coupé',
-      c.liveAt && c.wantsVideo && !seen && 'Caméra coupée',
+      c.peerPaused && c.peerHidden ? 'Sur une autre app : t\'entend, mais son micro est en pause' : c.peerHidden && 'En arrière-plan',
+      c.peerMic === false && !(c.peerPaused && c.peerHidden) && 'Micro coupé',
+      c.liveAt && c.wantsVideo && !seen && !c.peerHidden && 'Caméra coupée',
     ].filter(Boolean).join(', ');
     fit(c);
   }
@@ -309,9 +309,22 @@ export function createCalls(app) {
     } catch { c.cameras = 1; }
   }
 
-  function watchTracks(c) {
-    for (const t of c.local.getTracks()) t.addEventListener('ended', () => { if (call === c && document.visibilityState === 'visible') revive(c); });
+  /**
+   * iPhone coupe lui-même le micro et la caméra d'une app web dès qu'on la quitte :
+   * aucune ligne de code ne peut l'empêcher. Il le signale par « mute », puis les rend
+   * au retour par « unmute ». On prévient donc l'autre personne dans les deux cas.
+   */
+  function watch(c, track) {
+    track.addEventListener('ended', () => { if (call === c && document.visibilityState === 'visible') revive(c); });
+    for (const type of ['mute', 'unmute']) track.addEventListener(type, () => { if (call === c && c.local.getTracks().includes(track)) tell(c); });
   }
+
+  function watchTracks(c) {
+    for (const t of c.local.getTracks()) watch(c, t);
+  }
+
+  /** Coupé par le système, pas par moi. */
+  const held = (track) => Boolean(track && (track.muted || track.readyState === 'ended'));
 
   const videoSender = (link) => link?.video?.sender || null;
 
@@ -328,7 +341,7 @@ export function createCalls(app) {
     const stream = await navigator.mediaDevices.getUserMedia({ video: { ...SIGHT, ...wanted } });
     const [track] = stream.getVideoTracks();
     if (call !== c) { track.stop(); return null; }
-    track.addEventListener('ended', () => { if (call === c && document.visibilityState === 'visible') revive(c); });
+    watch(c, track);
     return track;
   }
 
@@ -415,13 +428,20 @@ export function createCalls(app) {
     if (!c.local || c.reviving || c.flipping) return;
     c.reviving = true;
     try {
-      const dead = (t) => !t || t.readyState === 'ended' || t.muted;
+      const dead = (t) => !t || held(t);
+      // iPhone les rend souvent tout seul, en une ou deux secondes. Les redemander trop
+      // tôt peut laisser une caméra noire : on lui laisse d'abord sa chance.
+      const waiting = () => c.local.getTracks().some((t) => t.muted && t.readyState === 'live');
+      for (let i = 0; i < 10 && waiting(); i += 1) {
+        await new Promise((ok) => { setTimeout(ok, 200); });
+        if (call !== c || document.visibilityState !== 'visible') return;
+      }
       const [voice] = c.local.getAudioTracks();
       if (dead(voice)) {
         const fresh = (await navigator.mediaDevices.getUserMedia({ audio: SOUND })).getAudioTracks()[0];
         if (call !== c) { fresh.stop(); return; }
         fresh.enabled = c.mic;
-        fresh.addEventListener('ended', () => { if (call === c && document.visibilityState === 'visible') revive(c); });
+        watch(c, fresh);
         if (voice) { c.local.removeTrack(voice); voice.stop(); }
         c.local.addTrack(fresh);
         await Promise.all([c.link, c.next].map((l) => l?.audio?.sender.replaceTrack(fresh)));
@@ -435,6 +455,7 @@ export function createCalls(app) {
       if (call === c) toast('Ton micro ou ta caméra n\'a pas repris. Coupe-le puis réactive-le.', 'error');
     } finally {
       c.reviving = false;
+      if (call === c) tell(c);
     }
   }
 
@@ -533,6 +554,7 @@ export function createCalls(app) {
     c.lostAt = 0;
     c.left = false;
     c.peerHidden = false;
+    c.peerPaused = false;
     quiet(c);
     showStream(c);
     if (!c.liveAt) {
@@ -558,9 +580,11 @@ export function createCalls(app) {
 
   function tell(c, link = c.link, extra = {}) {
     if (link?.dc?.readyState !== 'open') return;
+    const [voice] = c.local.getAudioTracks();
+    const [image] = c.local.getVideoTracks();
     try {
       link.dc.send(JSON.stringify({
-        cam: Boolean(c.cam || c.sharing), mic: c.mic, hidden: document.visibilityState !== 'visible', since: c.liveAt ? Date.now() - c.liveAt : 0, ...extra,
+        cam: Boolean(c.cam || c.sharing) && !held(image), mic: c.mic && !held(voice), paused: c.mic && held(voice), hidden: document.visibilityState !== 'visible', since: c.liveAt ? Date.now() - c.liveAt : 0, ...extra,
       }));
     } catch { /* liaison qui se ferme */ }
   }
@@ -573,6 +597,7 @@ export function createCalls(app) {
     c.peerCam = m.cam === true;
     c.peerMic = m.mic !== false;
     c.peerHidden = m.hidden === true;
+    c.peerPaused = m.paused === true;
     c.left = m.left === true;
     if (c.peerCam) c.wantsVideo = true;
     // Appel repris sur cet appareil : la durée continue au lieu de repartir de zéro.
@@ -770,10 +795,17 @@ export function createCalls(app) {
     const c = call;
     if (!c?.liveAt) return;
     tell(c);
-    if (document.visibilityState !== 'visible') return;
+    if (document.visibilityState !== 'visible') { c.leftAt = Date.now(); return; }
     keepAwake(c);
     playRemote(c);
-    setTimeout(() => { if (call === c) revive(c); }, 600); // le système rend parfois le micro tout seul
+    const paused = c.mic && held(c.local.getAudioTracks()[0]);
+    const away = Date.now() - (c.leftAt || Date.now());
+    revive(c).then(() => {
+      // Dit une fois par appel : sinon on croit avoir été entendu.
+      if (call !== c || !paused || away < 2000 || c.told || held(c.local.getAudioTracks()[0])) return;
+      c.told = true;
+      toast('Micro réactivé. iPhone l\'a mis en pause pendant que tu étais sur une autre app.');
+    });
     if (c.lostAt || c.link.pc.connectionState !== 'connected') {
       lost(c);
       if (!c.next || Date.now() - c.next.born > 5000) relink(c); // c'est moi qui reviens : j'essaie tout de suite

@@ -222,7 +222,7 @@ Quand un quota est atteint, l'app le dit. Les compteurs repartent à zéro chaqu
 
 **Appels.** À deux seulement. Le son et l'image passent directement d'un appareil à l'autre. Sans serveur relais d'appel (payant), certains réseaux 4G, 5G ou d'entreprise ne peuvent pas se joindre : l'app le dit et conseille le Wi-Fi. L'autre doit avoir l'app ouverte pour que ça sonne ; avec le relais de notifications, il est prévenu et peut l'ouvrir pendant les 40 secondes de sonnerie.
 
-- **Arrière-plan.** Passer à une autre app ne raccroche pas. Sur iPhone, c'est Apple qui décide : quitter l'app ou verrouiller l'écran peut couper le micro et la caméra d'une app web, et mettre l'appel en pause. L'autre personne reste en ligne jusqu'à 3 minutes et l'appel reprend au retour dans l'app.
+- **Arrière-plan.** Passer à une autre app ne raccroche pas. Sur iPhone, iOS coupe le micro et la caméra d'une app web dès qu'on la quitte : on entend encore l'autre, mais il ne nous entend plus. VibeChat ne peut pas l'empêcher. L'autre personne en est prévenue à l'écran, et tout reprend au retour. Pour faire autre chose sans rien couper, réduire l'appel et rester dans VibeChat. Si la liaison tombe, l'autre attend jusqu'à 3 minutes.
 - **Changer d'appareil.** Pendant un appel, ouvrir VibeChat sur un autre appareil avec le même compte affiche « Appel en cours, Continuer ici ». L'autre personne n'a rien à faire et rien ne sonne.
 - **Page fermée ou rechargée.** L'appel peut être repris pendant 45 secondes.
 
